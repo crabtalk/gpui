@@ -8,8 +8,7 @@
 //! - Touch-based input instead of mouse
 //! - System keyboard handling differs significantly
 
-use super::{CallbackSlot, application::IosApplicationState};
-use super::{IosDisplay, IosWindow};
+use crate::ios::{CallbackSlot, IosDisplay, IosWindow, application::IosApplicationState};
 use anyhow::anyhow;
 use block2::RcBlock;
 use futures::{
@@ -38,7 +37,7 @@ use objc2_ui_kit::{
 // Match UIScreen enumeration, including displays without a connected scene.
 use objc2_ui_kit::{UIScreenDidConnectNotification, UIScreenDidDisconnectNotification};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -56,6 +55,23 @@ pub(crate) struct IosPlatformState {
     display_observers: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     display_task: RefCell<Option<Task<()>>>,
     displays_changed_callback: CallbackSlot<Box<dyn FnMut()>>,
+    /// The appearance the app pinned its windows to; `None` follows the system.
+    appearance: Cell<Option<WindowAppearance>>,
+}
+
+impl IosPlatformState {
+    /// The UIKit style every window of the app is held to.
+    pub(super) fn interface_style(&self) -> UIUserInterfaceStyle {
+        match self.appearance.get() {
+            None => UIUserInterfaceStyle::Unspecified,
+            Some(WindowAppearance::Light | WindowAppearance::VibrantLight) => {
+                UIUserInterfaceStyle::Light
+            }
+            Some(WindowAppearance::Dark | WindowAppearance::VibrantDark) => {
+                UIUserInterfaceStyle::Dark
+            }
+        }
+    }
 }
 
 impl Default for IosPlatform {
@@ -81,6 +97,7 @@ impl IosPlatform {
             display_observers: RefCell::new(Vec::new()),
             display_task: RefCell::new(None),
             displays_changed_callback: CallbackSlot::default(),
+            appearance: Cell::default(),
         });
         let (sender, mut receiver) = mpsc::unbounded();
         let block = RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
@@ -268,6 +285,14 @@ impl Platform for IosPlatform {
             gpui::WindowBounds::Windowed(_) => {}
         }
         Ok(window)
+    }
+
+    fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
+        self.0.appearance.set(appearance);
+        let style = self.0.interface_style();
+        self.0.application.with_windows(|window| {
+            window.set_interface_style(style);
+        });
     }
 
     fn window_appearance(&self) -> WindowAppearance {

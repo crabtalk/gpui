@@ -410,6 +410,22 @@ impl Interactivity {
     pub fn on_pinch(&mut self, listener: impl Fn(&PinchEvent, &mut Window, &mut App) + 'static) {
         self.pinch_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
+                if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                    (listener)(event, window, cx);
+                }
+            }));
+    }
+
+    /// Bind the given callback to long presses over this element, every phase.
+    /// The imperative API equivalent to [`InteractiveElement::on_long_press`].
+    ///
+    /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
+    pub fn on_long_press(
+        &mut self,
+        listener: impl Fn(&LongPressEvent, &mut Window, &mut App) + 'static,
+    ) {
+        self.long_press_listeners
+            .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
                     (listener)(event, window, cx);
                 }
@@ -1106,6 +1122,21 @@ pub trait InteractiveElement: Sized {
         self
     }
 
+    /// Bind the given callback to long presses over this element, from the
+    /// touch's start to its release. Call [`Window::prevent_default`] on the
+    /// [`TouchPhase::Started`](crate::TouchPhase::Started) event to claim the
+    /// gesture; an unclaimed long press goes on to the platform's handling.
+    /// The fluent API equivalent to [`Interactivity::on_long_press`].
+    ///
+    /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
+    fn on_long_press(
+        mut self,
+        listener: impl Fn(&LongPressEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().on_long_press(listener);
+        self
+    }
+
     /// Bind the given callback to back-navigation gestures that start over this
     /// element, such as the iOS swipe from the leading screen edge. The innermost
     /// element with a back listener claims the gesture and receives every phase.
@@ -1789,6 +1820,9 @@ pub(crate) type ScrollListener =
 pub(crate) type PinchListener =
     Box<dyn Fn(&PinchEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
 
+pub(crate) type LongPressListener =
+    Box<dyn Fn(&LongPressEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
+
 pub(crate) type BackGestureListener =
     Box<dyn Fn(&BackGestureEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
 
@@ -2271,6 +2305,7 @@ pub struct Interactivity {
     pub(crate) scroll_listeners: Vec<ScrollListener>,
     pub(crate) pinch_listeners: Vec<PinchListener>,
     pub(crate) back_gesture_listeners: Vec<BackGestureListener>,
+    pub(crate) long_press_listeners: Vec<LongPressListener>,
     pub(crate) key_down_listeners: Vec<KeyDownListener>,
     pub(crate) key_up_listeners: Vec<KeyUpListener>,
     pub(crate) modifiers_changed_listeners: Vec<ModifiersChangedListener>,
@@ -2540,6 +2575,7 @@ impl Interactivity {
             || !self.scroll_listeners.is_empty()
             || self.has_pinch_listeners()
             || !self.back_gesture_listeners.is_empty()
+            || !self.long_press_listeners.is_empty()
             || self.drag_listener.is_some()
             || !self.drop_listeners.is_empty()
             || !self.drag_over_styles.is_empty()
@@ -2969,6 +3005,13 @@ impl Interactivity {
         for listener in self.back_gesture_listeners.drain(..) {
             let hitbox = hitbox.clone();
             window.on_mouse_event(move |event: &BackGestureEvent, phase, window, cx| {
+                listener(event, phase, &hitbox, window, cx);
+            })
+        }
+
+        for listener in self.long_press_listeners.drain(..) {
+            let hitbox = hitbox.clone();
+            window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
                 listener(event, phase, &hitbox, window, cx);
             })
         }

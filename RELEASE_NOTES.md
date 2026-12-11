@@ -48,6 +48,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Added
 
 - gpui: Build, read, and act on the accessibility tree from inside the application without a connected screen reader.
+- gpui: Expose long-press callbacks on elements and the platform's horizontal size class on windows.
+- gpui_platform_ios: Allow apps to pin window appearance. The status bar follows the window appearance by default.
 - gpui: Add `MissingGlyph::for_text_indices`, which turns the text indices of glyphs that exhausted font fallback into one report per grapheme cluster, for platform text systems that implement `set_missing_glyph_sink`. ([#385](https://github.com/zed-industries/gpui/pull/385))
 - gpui_platform_macos, gpui_platform_windows: `App::on_missing_glyphs` reports graphemes no font covers, as it already did on Linux and the web. Core Text counts glyphs drawn from its LastResort placeholder font as missing. ([#385](https://github.com/zed-industries/gpui/pull/385))
 - gpui: Add `StatefulInteractiveElement::aria_disabled` to mark elements disabled in the accessibility tree. ([#321](https://github.com/zed-industries/gpui/pull/321))
@@ -67,6 +69,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Replaying cached views is faster: a layer without nested layers is re-inserted with the bounds recorded when it was painted instead of being rebuilt, and fewer copies are made of each primitive added to the scene. ([#310](https://github.com/zed-industries/gpui/pull/310))
 
 ### Fixed
+
+- gpui: Route pinch gestures through scroll hit testing and accumulate trackpad motion before locking an axis.
 
 - gpui_platform_apple: Shape characters a font lacks with the fonts it lists as fallbacks on macOS and iOS when the app added those fonts with `add_fonts`. Core Text looked fallback families up only among installed fonts and used a system font instead. ([#380](https://github.com/zed-industries/gpui/pull/380))
 - gpui_renderer_wgpu: Shape characters a font lacks with the fonts it lists as fallbacks on Linux and the web. ASCII characters went to a system font instead, and so did characters only a fallback family's other faces cover, such as a glyph only its Bold face has. ([#380](https://github.com/zed-industries/gpui/pull/380))

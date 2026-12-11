@@ -12,9 +12,12 @@ pub use ios::{IosPlatform, current_platform};
 /// The foreground color used by the iOS status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StatusBarContentStyle {
+    /// Follows the window's appearance: light content in dark mode, dark
+    /// content in light mode.
+    #[default]
+    Automatic,
     /// Light status-bar content for dark backgrounds.
     Light,
     /// Dark status-bar content for light backgrounds.
-    #[default]
     Dark,
 }

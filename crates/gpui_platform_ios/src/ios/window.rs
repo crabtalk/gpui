@@ -9,25 +9,27 @@
 //! The window is backed by a UIWindow containing a UIViewController
 //! whose view hosts a CAMetalLayer.
 
-use super::events::*;
-use super::text_input::TextInputView;
-use super::{CallbackSlot, IosDisplay, platform::IosPlatformState};
+use crate::ios::{
+    CallbackSlot, IosDisplay, events::*, platform::IosPlatformState, text_input::TextInputView,
+};
 use gpui::{
     AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, Capslock, Corners, DevicePixels,
     DispatchEventResult, DisplayId, Edges, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
-    TouchEvent, TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowInsets, WindowParams, WindowVisibility, px, size,
+    PromptLevel, RequestFrameOptions, Scene, Size, SizeClass, TextInputConfiguration,
+    TextInputStateChange, TouchEvent, TouchId, TouchPhase, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets, WindowParams,
+    WindowVisibility, px, size,
 };
 use gpui_platform_apple::{
     main_thread_marker,
     metal_renderer::{Context as MetalContext, MetalRenderer},
 };
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
 use objc2::{
-    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    rc::Retained,
+    runtime::{AnyClass, AnyObject, ProtocolObject},
+    sel,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -35,14 +37,12 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::CAMetalLayer;
 use objc2_ui_kit::{
-    NSValueUIGeometryExtensions, UIKeyboardFrameEndUserInfoKey,
-    UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIStatusBarStyle,
-};
-use objc2_ui_kit::{
-    UICornerConfiguration, UICornerRadius, UIEvent, UIGestureRecognizer,
-    UIGestureRecognizerDelegate, UIPanGestureRecognizer, UIRectCorner, UIRectEdge, UIScreen,
-    UIScreenEdgePanGestureRecognizer, UIScrollTypeMask, UITouch, UITraitCollection,
-    UITraitEnvironment, UIUserInterfaceLayoutDirection, UIUserInterfaceStyle, UIView,
+    NSValueUIGeometryExtensions, UICornerConfiguration, UICornerRadius, UIEvent,
+    UIGestureRecognizer, UIGestureRecognizerDelegate, UIKeyboardFrameEndUserInfoKey,
+    UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIPanGestureRecognizer,
+    UIRectCorner, UIRectEdge, UIScreen, UIScreenEdgePanGestureRecognizer, UIScrollTypeMask,
+    UIStatusBarStyle, UITouch, UITraitCollection, UITraitEnvironment,
+    UIUserInterfaceLayoutDirection, UIUserInterfaceSizeClass, UIUserInterfaceStyle, UIView,
     UIViewAutoresizing, UIViewController, UIWindow, UIWindowScene,
 };
 use parking_lot::Mutex;
@@ -90,11 +90,14 @@ define_class!(
     impl ViewController {
         #[unsafe(method(preferredStatusBarStyle))]
         fn preferred_status_bar_style(&self) -> UIStatusBarStyle {
-            let style = STATUS_BAR_STYLE.load(std::sync::atomic::Ordering::Relaxed);
-            if style == 1 {
-                UIStatusBarStyle::LightContent
-            } else {
-                UIStatusBarStyle::DarkContent
+            match STATUS_BAR_STYLE.load(std::sync::atomic::Ordering::Relaxed) {
+                1 => UIStatusBarStyle::LightContent,
+                2 => UIStatusBarStyle::DarkContent,
+                // SAFETY: UIKit asks for the style on the main thread.
+                _ => match unsafe { self.traitCollection().userInterfaceStyle() } {
+                    UIUserInterfaceStyle::Dark => UIStatusBarStyle::LightContent,
+                    _ => UIStatusBarStyle::DarkContent,
+                },
             }
         }
 
@@ -123,8 +126,9 @@ pub fn set_status_bar_style(style: crate::StatusBarContentStyle) {
     use crate::StatusBarContentStyle;
 
     let value = match style {
+        StatusBarContentStyle::Automatic => 0,
         StatusBarContentStyle::Light => 1,
-        StatusBarContentStyle::Dark => 0,
+        StatusBarContentStyle::Dark => 2,
     };
     STATUS_BAR_STYLE.store(value, std::sync::atomic::Ordering::Relaxed);
 
@@ -163,6 +167,12 @@ define_class!(
                 {
                     self.ivars()
                         .with_window(IosWindowState::notify_appearance_changed);
+                }
+                if previous.map(|previous| previous.horizontalSizeClass())
+                    != Some(self.traitCollection().horizontalSizeClass())
+                {
+                    self.ivars()
+                        .with_window(|window| window.force_next_frame.set(true));
                 }
             }
         }
@@ -319,6 +329,8 @@ impl IosWindow {
             let window = UIWindow::initWithFrame(UIWindow::alloc(main_thread), bounds);
             (window, bounds, screen.scale())
         };
+
+        window.setOverrideUserInterfaceStyle(platform.interface_style());
 
         let metal_frame = CGRect::new(CGPoint::ZERO, screen_bounds_cg.size);
         let view = MetalView::new(metal_frame, main_thread);
@@ -696,7 +708,14 @@ impl IosWindowState {
             .with(|callback| callback(self.current_insets()));
     }
 
+    /// Holds the window to `style`; `Unspecified` follows the system.
+    pub(super) fn set_interface_style(&self, style: UIUserInterfaceStyle) {
+        self.window.setOverrideUserInterfaceStyle(style);
+        self.view_controller.setNeedsStatusBarAppearanceUpdate();
+    }
+
     fn notify_appearance_changed(&self) {
+        self.view_controller.setNeedsStatusBarAppearanceUpdate();
         self.appearance_changed_callback.with(|callback| callback());
     }
 
@@ -1025,6 +1044,14 @@ impl PlatformWindow for IosWindow {
 
     fn insets(&self) -> WindowInsets {
         self.current_insets()
+    }
+
+    fn horizontal_size_class(&self) -> SizeClass {
+        // SAFETY: The trait collection is read on the platform's main thread.
+        match unsafe { self.view.traitCollection().horizontalSizeClass() } {
+            UIUserInterfaceSizeClass::Compact => SizeClass::Compact,
+            _ => SizeClass::Regular,
+        }
     }
 
     fn on_insets_changed(&self, callback: Box<dyn FnMut(WindowInsets)>) {
