@@ -2180,7 +2180,7 @@ impl Window {
                     while let Ok(request) = action_receiver.recv().await {
                         handle
                             .update(&mut async_cx, |_, window, cx| {
-                                window.handle_a11y_action(request, cx);
+                                window.perform_a11y_action(request, cx);
                             })
                             .with_context(|| {
                                 format!(
@@ -3599,13 +3599,11 @@ impl Window {
         &self.rendered_frame.scene
     }
 
-    /// Returns the quads in the most recently rendered frame's scene, so tests can assert on
-    /// painted output without rasterizing the frame. Quad bounds are in scaled pixels and are
-    /// not clipped; each quad carries the content mask it will be clipped to when drawn. Quads
-    /// whose bounds don't intersect their content mask are culled at paint time and won't appear.
+    /// Returns each quad that drew anything in the last frame, including cached
+    /// views, with its bounds and content mask in scaled pixels.
     #[cfg(any(test, feature = "test-support"))]
     pub fn painted_quads(&self) -> Vec<Quad> {
-        self.rendered_frame.scene.quads.clone()
+        self.rendered_frame.scene.painted_quads()
     }
 
     /// Returns the underlines in the most recently rendered frame's scene.
@@ -4604,7 +4602,8 @@ impl Window {
         self.a11y.sync_active_flag();
         let a11y_active_end_of_frame = self.a11y.is_active();
 
-        let should_send_a11y_update = a11y_active_start_of_frame && a11y_active_end_of_frame;
+        let should_send_a11y_update =
+            a11y_active_start_of_frame && a11y_active_end_of_frame && self.a11y.platform_active();
 
         if a11y_active_start_of_frame {
             // Harvest frame metadata for the debug dump while the live window
@@ -5550,7 +5549,11 @@ impl Window {
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
         };
+        #[cfg(any(test, feature = "test-support"))]
+        let first_piece = self.next_frame.scene.len();
         self.insert_quad(quad);
+        #[cfg(any(test, feature = "test-support"))]
+        self.next_frame.scene.record_quad(quad, first_piece);
     }
 
     fn insert_quad(&mut self, quad: Quad) {
@@ -8140,6 +8143,18 @@ impl Window {
         self.a11y.debug_tree_json()
     }
 
+    /// Build the accessibility tree for an in-process reader even when no
+    /// assistive technology is connected. Inaccessible windows build no tree.
+    pub fn request_a11y_tree(&mut self, requested: bool) {
+        self.a11y.requested = requested;
+        self.refresh();
+    }
+
+    /// Returns the last accessibility tree built by this window.
+    pub fn a11y_tree(&self) -> Option<&accesskit::TreeUpdate> {
+        self.a11y.last_tree()
+    }
+
     /// Register a listener for an accessibility action on a specific node.
     /// The listener will be called when a screen reader requests the given
     /// action on the node identified by `node_id`.
@@ -8158,8 +8173,9 @@ impl Window {
             .push((action, Box::new(listener)));
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
+    /// Dispatch an accessibility action against a node in the last tree.
+    /// A node's listeners run before the window's default action.
+    pub fn perform_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
         // Take listeners out temporarily so the closures can borrow Window
         // mutably, then restore them afterward.
         if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {

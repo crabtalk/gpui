@@ -67,6 +67,10 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    #[cfg(any(test, feature = "test-support"))]
+    quad_sources: Vec<(usize, Quad)>,
+    #[cfg(any(test, feature = "test-support"))]
+    quad_orders: Vec<DrawOrder>,
 }
 
 #[expect(missing_docs)]
@@ -86,6 +90,29 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.quad_sources.clear();
+            self.quad_orders.clear();
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn record_quad(&mut self, quad: Quad, first_piece: usize) {
+        if self.len() > first_piece {
+            self.quad_sources.push((first_piece, quad));
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn painted_quads(&self) -> Vec<Quad> {
+        self.quad_sources
+            .iter()
+            .map(|&(first_piece, quad)| Quad {
+                order: self.quad_orders[first_piece],
+                ..quad
+            })
+            .collect()
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -182,11 +209,9 @@ impl Scene {
         let order =
             self.primitive_bounds
                 .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
-        for range in layer.primitives {
-            for operation in &paint_operations[range] {
-                if let PaintOperation::Primitive(primitive) = operation {
-                    self.push_primitive(primitive, order);
-                }
+        for index in layer.primitives.into_iter().flatten() {
+            if let PaintOperation::Primitive(primitive) = &paint_operations[index] {
+                self.push_primitive(primitive, order, index);
             }
         }
     }
@@ -210,22 +235,22 @@ impl Scene {
             if primitive.kind() == PrimitiveKind::NativeView {
                 self.insert_layer_part(&part);
                 part.clear();
-                self.insert_layer_part(&[primitive]);
+                self.insert_layer_part(&[(index, primitive)]);
             } else {
-                part.push(primitive);
+                part.push((index, primitive));
             }
         }
         self.insert_layer_part(&part);
     }
 
-    fn insert_layer_part(&mut self, primitives: &[&Primitive]) {
-        let Some(first) = primitives.first() else {
+    fn insert_layer_part(&mut self, primitives: &[(usize, &Primitive)]) {
+        let Some((_, first)) = primitives.first() else {
             return;
         };
         let mut bounds = first.clipped_bounds();
         let mut max_kind = PrimitiveKind::Shadow;
         let mut max_shared_kind = PrimitiveKind::NativeView;
-        for primitive in primitives {
+        for (_, primitive) in primitives {
             let kind = primitive.kind();
             bounds = bounds.join(&primitive.clipped_bounds());
             max_kind = max_kind.max(kind);
@@ -234,8 +259,8 @@ impl Scene {
         let order = self
             .primitive_bounds
             .insert(bounds, max_kind, max_shared_kind);
-        for primitive in primitives {
-            self.push_primitive(primitive, order);
+        for &(index, primitive) in primitives {
+            self.push_primitive(primitive, order, index);
         }
     }
 
@@ -266,7 +291,7 @@ impl Scene {
             let order = self
                 .primitive_bounds
                 .insert(clipped_bounds, kind, kind.max_shared_kind());
-            self.push_primitive(&primitive, order);
+            self.push_primitive(&primitive, order, self.len());
         }
         self.paint_operations
             .push(PaintOperation::Primitive(primitive));
@@ -274,10 +299,19 @@ impl Scene {
     }
 
     #[inline]
-    fn push_primitive(&mut self, primitive: &Primitive, order: DrawOrder) {
+    fn push_primitive(&mut self, primitive: &Primitive, order: DrawOrder, _index: usize) {
         match primitive {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..*shadow }),
-            Primitive::Quad(quad) => self.quads.push(Quad { order, ..*quad }),
+            Primitive::Quad(quad) => {
+                self.quads.push(Quad { order, ..*quad });
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    if self.quad_orders.len() <= _index {
+                        self.quad_orders.resize(_index + 1, 0);
+                    }
+                    self.quad_orders[_index] = order;
+                }
+            }
             Primitive::Path(path) => {
                 let mut path = path.clone();
                 path.order = order;
@@ -309,6 +343,21 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let start = prev_scene
+                .quad_sources
+                .partition_point(|(index, _)| *index < range.start);
+            let end = prev_scene
+                .quad_sources
+                .partition_point(|(index, _)| *index < range.end);
+            let scene_start = self.len();
+            self.quad_sources.extend(
+                prev_scene.quad_sources[start..end]
+                    .iter()
+                    .map(|&(index, quad)| (scene_start + index - range.start, quad)),
+            );
+        }
         let mut operations = &prev_scene.paint_operations[range];
         self.paint_operations.reserve(operations.len());
         while let [operation, rest @ ..] = operations {
@@ -374,9 +423,10 @@ impl Scene {
                 layer_bounds.max_kind,
                 layer_bounds.max_shared_kind,
             );
-            for operation in primitives {
+            let start = self.len() + 1;
+            for (offset, operation) in primitives.iter().enumerate() {
                 if let PaintOperation::Primitive(primitive) = operation {
-                    self.push_primitive(primitive, order);
+                    self.push_primitive(primitive, order, start + offset);
                 }
             }
         }
