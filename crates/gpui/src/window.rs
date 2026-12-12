@@ -9,24 +9,24 @@ use crate::taffy::TaffyLayoutEngine;
 use crate::view::ViewElementState;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
-    BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
-    Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
-    Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
-    GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
-    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, BackdropBlur,
+    Background, BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode,
+    CursorStyle, Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree,
+    DisplayId, Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global,
+    GlobalElementId, GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero,
+    KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
+    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
+    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -2907,6 +2907,34 @@ pub struct DispatchEventResult {
     pub default_prevented: bool,
 }
 
+/// What a backdrop blur paints: the frost, the lens over it, and its tint.
+#[derive(Debug, Clone, Copy)]
+pub struct GlassEffect {
+    /// Gaussian sigma applied to the snapshot. Zero skips the blur.
+    pub blur_radius: Pixels,
+    /// How deep the lens profile reaches in from the rim. Zero paints flat.
+    pub lens: Pixels,
+    /// The furthest the rim may drag the backdrop.
+    pub reach: Pixels,
+    /// Displacement amplitude; its sign picks the direction.
+    pub magnify: f32,
+    /// Per-channel spread of the displacement, the chromatic fringe.
+    pub dispersion: f32,
+    /// Slope of `out = gain * saturated(backdrop) + tint`.
+    pub gain: f32,
+    /// How far the backdrop's chroma is pushed from its own grey before the
+    /// gain. 1 passes it through.
+    pub saturation: f32,
+    /// The offset in that line.
+    pub tint: Hsla,
+    /// How much white the lit rim adds, 0..1.
+    pub edge: f32,
+    /// How far in that light falls off to nothing.
+    pub edge_width: Pixels,
+    /// Width of the coverage ramp at the shape's boundary. Zero is a hard edge.
+    pub edge_aa: Pixels,
+}
+
 /// Indicates which region of the window is visible. Content falling outside of this mask will not be
 /// rendered. A mask is a rectangle with optional corner radii, so a child of a rounded box is clipped
 /// to its shape rather than to its bounding box.
@@ -5593,11 +5621,40 @@ impl Window {
         corner_radii: Corners<Pixels>,
         shadows: &[BoxShadow],
     ) {
+        self.drop_shadows(bounds, corner_radii, shadows, false);
+    }
+
+    /// [`Self::paint_drop_shadows`], with the element's own shape cut out of
+    /// each shadow, for an element whose fill doesn't cover what is under it,
+    /// such as glass.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_drop_shadows_outside(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        shadows: &[BoxShadow],
+    ) {
+        self.drop_shadows(bounds, corner_radii, shadows, true);
+    }
+
+    fn drop_shadows(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        shadows: &[BoxShadow],
+        outside: bool,
+    ) {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
+        let (element_bounds, element_corner_radii) = if outside {
+            (self.cover_bounds(bounds), corner_radii.scale(scale_factor))
+        } else {
+            Default::default()
+        };
         for shadow in shadows {
             if shadow.inset {
                 continue;
@@ -5618,6 +5675,8 @@ impl Window {
                 color: shadow.color.opacity(opacity),
                 shape_bounds,
                 shape_corner_radii: corner_radii.scale(scale_factor),
+                element_bounds,
+                element_corner_radii,
                 inset: false.into(),
                 pad: 0,
             });
@@ -5663,10 +5722,56 @@ impl Window {
                 color: shadow.color.opacity(opacity),
                 shape_bounds: self.cover_bounds(hole),
                 shape_corner_radii: hole_corner_radii.scale(scale_factor),
+                element_bounds: Bounds::default(),
+                element_corner_radii: Corners::default(),
                 inset: true.into(),
                 pad: 0,
             });
         }
+    }
+
+    /// Paint glass over `bounds`: what is already painted beneath it is
+    /// snapshotted and painted back through `glass` inside the rounded rect.
+    /// Only the Metal renderer draws it; elsewhere nothing is painted, so
+    /// callers keep a fill of their own. What is painted after this call
+    /// composites on top.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_backdrop_blur(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        glass: GlassEffect,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let scale_factor = self.scale_factor();
+        // A radius past half the box reads every fragment as outside it.
+        let corner_radii = corner_radii.clamp_radii_for_quad_size(bounds.size);
+        let opacity = self.element_opacity();
+        self.next_frame.scene.insert_primitive(BackdropBlur {
+            order: 0,
+            blur_radius: glass.blur_radius.scale(scale_factor),
+            bounds: bounds.scale(scale_factor),
+            content_mask: self.content_mask().scale(scale_factor),
+            corner_radii: corner_radii.scale(scale_factor),
+            lens: glass.lens.scale(scale_factor),
+            reach: glass.reach.scale(scale_factor),
+            magnify: glass.magnify,
+            dispersion: glass.dispersion,
+            gain: glass.gain,
+            saturation: glass.saturation,
+            tint: glass.tint,
+            edge: glass.edge,
+            edge_width: glass.edge_width.scale(scale_factor),
+            edge_aa: glass.edge_aa.scale(scale_factor),
+            opacity,
+        });
+    }
+
+    /// The backdrop blurs in the most recently rendered frame, cached views'
+    /// replayed paint included, in draw order.
+    pub fn backdrop_blurs(&self) -> &[BackdropBlur] {
+        &self.rendered_frame.scene.backdrop_blurs
     }
 
     fn largest_border_interior(quad: &Quad) -> Bounds<ScaledPixels> {

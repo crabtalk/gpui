@@ -196,7 +196,7 @@ fn load_quad(instance_id: u32) -> Quad {
 }
 
 fn load_shadow(instance_id: u32) -> Shadow {
-    var cursor = instance_cursor(instance_id * 32u);
+    var cursor = instance_cursor(instance_id * 40u);
     return Shadow(
         read_word(&cursor),
         read_f32(&cursor),
@@ -204,6 +204,8 @@ fn load_shadow(instance_id: u32) -> Shadow {
         read_corners(&cursor),
         ContentMask(read_bounds(&cursor), read_corners(&cursor)),
         read_hsla(&cursor),
+        read_bounds(&cursor),
+        read_corners(&cursor),
         read_bounds(&cursor),
         read_corners(&cursor),
         read_word(&cursor),

@@ -136,3 +136,113 @@ fn a_rounded_content_mask_clips_an_opaque_quad_to_its_corners() -> Result<()> {
     );
     Ok(())
 }
+
+fn solid_quad(bounds: Bounds<gpui::ScaledPixels>, color: Hsla) -> Quad {
+    Quad {
+        order: 0,
+        border_style: BorderStyle::Solid,
+        bounds,
+        content_mask: ContentMask::new(bounds),
+        background: color.into(),
+        border_color: color,
+        corner_radii: Corners::default(),
+        border_widths: Edges::default(),
+    }
+}
+
+fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<gpui::ScaledPixels> {
+    Bounds {
+        origin: Point {
+            x: x.into(),
+            y: y.into(),
+        },
+        size: Size {
+            width: width.into(),
+            height: height.into(),
+        },
+    }
+}
+
+#[test]
+fn a_drop_shadow_painted_outside_leaves_its_element_clear() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let element = rect(20., 20., 40., 40.);
+    let mut scene = Scene::default();
+    scene.insert_primitive(gpui::Shadow {
+        order: 0,
+        blur_radius: 0f32.into(),
+        bounds: rect(10., 10., 60., 60.),
+        corner_radii: Corners::default(),
+        content_mask: ContentMask::new(rect(0., 0., 80., 80.)),
+        color: gpui::red(),
+        shape_bounds: rect(15., 15., 50., 50.),
+        shape_corner_radii: Corners::default(),
+        element_bounds: element,
+        element_corner_radii: Corners::default(),
+        inset: false.into(),
+        pad: 0,
+    });
+    scene.finish();
+    let image = renderer.render_scene_to_image(
+        &scene,
+        Size {
+            width: DevicePixels(80),
+            height: DevicePixels(80),
+        },
+    )?;
+    assert!(
+        image.get_pixel(17, 40).0[0] > 250,
+        "the shadow around the element is missing"
+    );
+    assert_eq!(
+        image.get_pixel(40, 40).0[0],
+        0,
+        "the shadow covers its element"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn glass_blurs_what_is_beneath_it_and_not_what_is_painted_after() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(rect(0., 0., 40., 80.), gpui::red()));
+    scene.insert_primitive(solid_quad(rect(40., 0., 40., 80.), gpui::blue()));
+    scene.insert_primitive(gpui::BackdropBlur {
+        order: 0,
+        blur_radius: 8f32.into(),
+        bounds: rect(0., 0., 80., 80.),
+        content_mask: ContentMask::new(rect(0., 0., 80., 80.)),
+        corner_radii: Corners::default(),
+        lens: 0f32.into(),
+        reach: 0f32.into(),
+        magnify: 0.,
+        dispersion: 0.,
+        gain: 1.,
+        saturation: 1.,
+        tint: gpui::transparent_black(),
+        edge: 0.,
+        edge_width: 0f32.into(),
+        edge_aa: 1f32.into(),
+        opacity: 1.,
+    });
+    scene.insert_primitive(solid_quad(rect(60., 60., 10., 10.), gpui::red()));
+    scene.finish();
+    let image = renderer.render_scene_to_image(
+        &scene,
+        Size {
+            width: DevicePixels(80),
+            height: DevicePixels(80),
+        },
+    )?;
+    let seam = image.get_pixel(40, 40).0;
+    assert!(
+        seam[0] > 60 && seam[2] > 60,
+        "the seam between red and blue is not blurred: {seam:?}"
+    );
+    assert_color(image.get_pixel(5, 40).0, [255, 0, 0, 255]);
+    // Painted after the glass, so drawn sharp over it.
+    assert_color(image.get_pixel(65, 65).0, [255, 0, 0, 255]);
+    Ok(())
+}

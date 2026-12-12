@@ -900,6 +900,8 @@ struct Shadow {
     Hsla color;
     Bounds shape_bounds;
     Corners shape_corner_radii;
+    Bounds element_bounds;
+    Corners element_corner_radii;
     uint inset;
     uint pad; // align to 8 bytes
 };
@@ -1014,6 +1016,10 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
         alpha = 1.0 - alpha;
         float element_distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
         alpha *= saturate(0.5 - element_distance);
+    } else if (shadow.element_bounds.size.x > 0. && shadow.element_bounds.size.y > 0.) {
+        // A drop shadow cut out of its element: nothing inside it, all of it out.
+        float element_distance = quad_sdf(input.position.xy, shadow.element_bounds, shadow.element_corner_radii);
+        alpha *= saturate(0.5 + element_distance);
     }
 
     return input.color * float4(1., 1., 1., alpha * mask_alpha(input.position.xy, shadow.content_mask));

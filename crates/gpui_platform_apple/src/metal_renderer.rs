@@ -2,12 +2,16 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, BackdropBlur, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "headless-renderer"))]
 use image::RgbaImage;
-use objc2::{Message, rc::Retained, runtime::ProtocolObject};
+use objc2::{
+    Message, class, msg_send,
+    rc::Retained,
+    runtime::{AnyObject, ProtocolObject},
+};
 use objc2_core_foundation::{CFRetained, CGSize};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
 use objc2_core_video::{
@@ -20,6 +24,8 @@ use objc2_foundation::{NSRange, NSString};
 use objc2_metal::MTLCommandBufferStatus;
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLCopyAllDevices;
+#[cfg(any(test, feature = "headless-renderer"))]
+use objc2_metal::MTLRegion;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
     MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
@@ -29,8 +35,7 @@ use objc2_metal::{
     MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
     MTLTextureUsage, MTLViewport,
 };
-#[cfg(any(test, feature = "headless-renderer"))]
-use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
+use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLResource, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
@@ -53,6 +58,9 @@ use std::{
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
 #[cfg(feature = "runtime_shaders")]
 const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitched_shaders.metal"));
+#[link(name = "MetalPerformanceShaders", kind = "framework")]
+unsafe extern "C" {}
+
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
@@ -147,6 +155,14 @@ pub struct MetalRenderer {
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    backdrop_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// The frame copied at a backdrop blur, and that copy blurred.
+    backdrop_textures: Option<(
+        Retained<ProtocolObject<dyn MTLTexture>>,
+        Retained<ProtocolObject<dyn MTLTexture>>,
+    )>,
+    /// The `MPSImageGaussianBlur` last made, with its sigma.
+    backdrop_kernel: Option<(f32, Retained<AnyObject>)>,
     underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -326,6 +342,16 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
             false,
         )?;
+        // The pass replaces its region and mixes against the backdrop itself.
+        let backdrop_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "backdrop_blur",
+            "backdrop_blur_vertex",
+            "backdrop_blur_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            false,
+        )?;
         let underlines_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -409,6 +435,9 @@ impl MetalRenderer {
             shadows_pipeline_state,
             quads_pipeline_state,
             opaque_quads_pipeline_state,
+            backdrop_pipeline_state,
+            backdrop_textures: None,
+            backdrop_kernel: None,
             underlines_pipeline_state,
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
@@ -485,6 +514,12 @@ impl MetalRenderer {
         if shows_native_views != self.shows_native_views {
             self.shows_native_views = shows_native_views;
             layer.setOpaque(self.opaque && !shows_native_views);
+        }
+        // A backdrop blur copies the frame drawn so far, which a
+        // framebuffer-only drawable can't be read for. Once a window paints
+        // glass, its drawables stay readable.
+        if !scene.backdrop_blurs.is_empty() && layer.framebufferOnly() {
+            layer.setFramebufferOnly(false);
         }
         let Some(drawable) = layer.nextDrawable() else {
             log::error!(
@@ -743,37 +778,31 @@ impl MetalRenderer {
             .commandBuffer()
             .context("creating command buffer")?;
         let alpha = if self.opaque { 1. } else { 0. };
-        let depth_texture = self.depth_texture_matching(texture)?;
+        let has_blurs = !scene.backdrop_blurs.is_empty();
+        // A blur ends the render pass, so the depth buffer has to outlive it.
+        let depth_texture = self.depth_texture_matching(texture, has_blurs)?;
+        let depth_scale = quad_depth_scale(scene.quads.len());
 
-        let command_encoder = new_command_encoder_for_texture(
+        let mut command_encoder = new_command_encoder_for_texture(
             &command_buffer,
             texture,
             &depth_texture,
             viewport_size,
-            MTLClearColor {
+            depth_scale,
+            Some(MTLClearColor {
                 red: 0.,
                 green: 0.,
                 blue: 0.,
                 alpha,
-            },
+            }),
         )?;
-        let depth_scale = quad_depth_scale(scene.quads.len());
-        // SAFETY: Metal copies both values, which match every vertex shader's
-        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
-        unsafe {
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&viewport_size).cast(),
-                mem::size_of_val(&viewport_size),
-                GlobalInputIndex::ViewportSize as usize,
-            );
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&depth_scale).cast(),
-                mem::size_of_val(&depth_scale),
-                GlobalInputIndex::DepthScale as usize,
-            );
-        }
 
-        self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
+        // Opaque quads are drawn front to back ahead of everything else. A blur
+        // reads only what is beneath it, so with one in the frame each batch's
+        // opaque quads wait for that batch instead.
+        if !has_blurs {
+            self.draw_opaque_quads(0..scene.quads.len(), instance_bindings, &command_encoder);
+        }
         command_encoder.setDepthStencilState(Some(&self.depth_test_state));
 
         let mut quad_cursor: u32 = 0;
@@ -802,6 +831,10 @@ impl MetalRenderer {
                 }
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
+                    if has_blurs {
+                        self.draw_opaque_quads(range.clone(), instance_bindings, &command_encoder);
+                        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                    }
                     self.draw_quads(range, instance_bindings, &command_encoder)
                 }
                 PrimitiveBatch::Paths(range) => {
@@ -848,6 +881,33 @@ impl MetalRenderer {
                 PrimitiveBatch::NativeViews(range) => {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
+                PrimitiveBatch::BackdropBlurs(range) => {
+                    for index in range {
+                        command_encoder.endEncoding();
+                        let (blurred, sharp) = self.blur_backdrop(
+                            &scene.backdrop_blurs[index],
+                            texture,
+                            &command_buffer,
+                        )?;
+                        command_encoder = new_command_encoder_for_texture(
+                            &command_buffer,
+                            texture,
+                            &depth_texture,
+                            viewport_size,
+                            depth_scale,
+                            None,
+                        )?;
+                        self.draw_backdrop(
+                            index,
+                            instance_bindings,
+                            viewport_size,
+                            &blurred,
+                            &sharp,
+                            &command_encoder,
+                        );
+                        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                    }
+                }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
         }
@@ -857,13 +917,22 @@ impl MetalRenderer {
         Ok(command_buffer)
     }
 
+    /// A depth texture the size of `target`. A `persistent` one is kept
+    /// across render passes; otherwise Apple GPUs keep it in tile memory.
     fn depth_texture_matching(
         &mut self,
         target: &ProtocolObject<dyn MTLTexture>,
+        persistent: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+        let storage = if self.is_apple_gpu && !persistent {
+            MTLStorageMode::Memoryless
+        } else {
+            MTLStorageMode::Private
+        };
         if let Some(depth_texture) = &self.depth_texture
             && depth_texture.width() == target.width()
             && depth_texture.height() == target.height()
+            && depth_texture.storageMode() == storage
         {
             return Ok(depth_texture.clone());
         }
@@ -875,13 +944,7 @@ impl MetalRenderer {
         }
         descriptor.setPixelFormat(MTLPixelFormat::Depth32Float);
         descriptor.setUsage(MTLTextureUsage::RenderTarget);
-        // The depth buffer never leaves its render pass, so Apple GPUs can keep
-        // it in tile memory without allocating any backing store.
-        descriptor.setStorageMode(if self.is_apple_gpu {
-            MTLStorageMode::Memoryless
-        } else {
-            MTLStorageMode::Private
-        });
+        descriptor.setStorageMode(storage);
         let depth_texture = self
             .device
             .newTextureWithDescriptor(&descriptor)
@@ -890,16 +953,18 @@ impl MetalRenderer {
         Ok(depth_texture)
     }
 
+    /// Draws the opaque quads among `quads` front to back. The shader walks
+    /// back from `quads.end`.
     fn draw_opaque_quads(
         &self,
-        quad_count: usize,
+        quads: Range<usize>,
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
-        if quad_count == 0 {
+        if quads.is_empty() {
             return;
         }
-        let quad_count_value = quad_count as u32;
+        let quad_count_value = quads.end as u32;
 
         command_encoder.setRenderPipelineState(&self.opaque_quads_pipeline_state);
         command_encoder.setDepthStencilState(Some(&self.depth_write_state));
@@ -920,8 +985,163 @@ impl MetalRenderer {
                 MTLPrimitiveType::TriangleStrip,
                 0,
                 4,
-                quad_count,
+                quads.len(),
                 0,
+            );
+        }
+    }
+
+    /// Copies what `texture` holds so far and blurs the copy by `blur`'s
+    /// radius, returning the blurred copy and the sharp one.
+    fn blur_backdrop(
+        &mut self,
+        blur: &BackdropBlur,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<(
+        Retained<ProtocolObject<dyn MTLTexture>>,
+        Retained<ProtocolObject<dyn MTLTexture>>,
+    )> {
+        let (sharp, blurred) = self.backdrop_textures(texture)?;
+        let blit = command_buffer
+            .blitCommandEncoder()
+            .context("creating backdrop blit encoder")?;
+        // SAFETY: Both textures share `texture`'s size and pixel format.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                texture,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLSize {
+                    width: texture.width(),
+                    height: texture.height(),
+                    depth: 1,
+                },
+                &sharp,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+            );
+        }
+        blit.endEncoding();
+        if blur.blur_radius.0 <= 0. {
+            return Ok((sharp.clone(), sharp));
+        }
+        let kernel = self.gaussian_kernel(blur.blur_radius.0);
+        // SAFETY: The kernel was made on this device, and `blurred` is writable.
+        unsafe {
+            let _: () = msg_send![
+                kernel,
+                encodeToCommandBuffer: command_buffer,
+                sourceTexture: &*sharp,
+                destinationTexture: &*blurred
+            ];
+        }
+        Ok((blurred, sharp))
+    }
+
+    fn backdrop_textures(
+        &mut self,
+        target: &ProtocolObject<dyn MTLTexture>,
+    ) -> Result<(
+        Retained<ProtocolObject<dyn MTLTexture>>,
+        Retained<ProtocolObject<dyn MTLTexture>>,
+    )> {
+        if let Some((sharp, blurred)) = &self.backdrop_textures
+            && sharp.width() == target.width()
+            && sharp.height() == target.height()
+            && sharp.pixelFormat() == target.pixelFormat()
+        {
+            return Ok((sharp.clone(), blurred.clone()));
+        }
+        let descriptor = MTLTextureDescriptor::new();
+        // SAFETY: The size is the size of an existing render target, which the device supports.
+        unsafe {
+            descriptor.setWidth(target.width());
+            descriptor.setHeight(target.height());
+        }
+        descriptor.setPixelFormat(target.pixelFormat());
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        descriptor.setUsage(MTLTextureUsage::ShaderRead);
+        let sharp = self
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .context("allocating backdrop snapshot")?;
+        descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+        let blurred = self
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .context("allocating blurred backdrop")?;
+        self.backdrop_textures = Some((sharp.clone(), blurred.clone()));
+        Ok((sharp, blurred))
+    }
+
+    fn gaussian_kernel(&mut self, sigma: f32) -> &AnyObject {
+        if self
+            .backdrop_kernel
+            .as_ref()
+            .is_some_and(|(cached, _)| (*cached - sigma).abs() >= 0.01)
+        {
+            self.backdrop_kernel = None;
+        }
+        let device = &self.device;
+        let (_, kernel) = self.backdrop_kernel.get_or_insert_with(|| unsafe {
+            let kernel: Retained<AnyObject> = msg_send![
+                msg_send![class!(MPSImageGaussianBlur), alloc],
+                initWithDevice: &**device,
+                sigma: sigma
+            ];
+            // `MPSImageEdgeModeClamp`: past the frame's edge the blur reads its edge.
+            let _: () = msg_send![&*kernel, setEdgeMode: 1usize];
+            (sigma, kernel)
+        });
+        kernel
+    }
+
+    fn draw_backdrop(
+        &self,
+        index: usize,
+        bindings: &InstanceBindings,
+        viewport_size: Size<DevicePixels>,
+        blurred: &ProtocolObject<dyn MTLTexture>,
+        sharp: &ProtocolObject<dyn MTLTexture>,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        encoder.setRenderPipelineState(&self.backdrop_pipeline_state);
+        encoder.setDepthStencilState(None);
+        // SAFETY: The blurs match the shader layout and slot, Metal retains the buffer and
+        // texture, and `index` is within the scene's blurs.
+        unsafe {
+            encoder.setVertexBuffer_offset_atIndex(
+                Some(&bindings.backdrop_blurs.buffer),
+                bindings.backdrop_blurs.offset,
+                BackdropBlurInputIndex::Blurs as usize,
+            );
+            encoder.setFragmentBuffer_offset_atIndex(
+                Some(&bindings.backdrop_blurs.buffer),
+                bindings.backdrop_blurs.offset,
+                BackdropBlurInputIndex::Blurs as usize,
+            );
+            encoder.setFragmentBytes_length_atIndex(
+                ptr::NonNull::from(&viewport_size).cast(),
+                mem::size_of_val(&viewport_size),
+                BackdropBlurInputIndex::ViewportSize as usize,
+            );
+            encoder.setFragmentTexture_atIndex(
+                Some(blurred),
+                BackdropBlurInputIndex::SourceTexture as usize,
+            );
+            encoder.setFragmentTexture_atIndex(
+                Some(sharp),
+                BackdropBlurInputIndex::SharpTexture as usize,
+            );
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                1,
+                index,
             );
         }
     }
@@ -1317,13 +1537,21 @@ impl MetalRenderer {
     }
 }
 
+/// An encoder drawing into `texture`, which clears it to `clear_color` or,
+/// with none, carries on from what it and `depth_texture` hold.
 fn new_command_encoder_for_texture(
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     texture: &ProtocolObject<dyn MTLTexture>,
     depth_texture: &ProtocolObject<dyn MTLTexture>,
     viewport_size: Size<DevicePixels>,
-    clear_color: MTLClearColor,
+    depth_scale: f32,
+    clear_color: Option<MTLClearColor>,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
+    let load_action = if clear_color.is_some() {
+        MTLLoadAction::Clear
+    } else {
+        MTLLoadAction::Load
+    };
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
     // SAFETY: Index zero is within the render pass's color attachment array.
     let color_attachment = unsafe {
@@ -1333,15 +1561,22 @@ fn new_command_encoder_for_texture(
     };
     color_attachment.setTexture(Some(texture));
     color_attachment.setStoreAction(MTLStoreAction::Store);
-    color_attachment.setLoadAction(MTLLoadAction::Clear);
-    color_attachment.setClearColor(clear_color);
+    color_attachment.setLoadAction(load_action);
+    if let Some(clear_color) = clear_color {
+        color_attachment.setClearColor(clear_color);
+    }
 
     let depth_attachment = render_pass_descriptor.depthAttachment();
     depth_attachment.setTexture(Some(depth_texture));
-    depth_attachment.setLoadAction(MTLLoadAction::Clear);
+    depth_attachment.setLoadAction(load_action);
     depth_attachment.setClearDepth(0.0);
-    // The depth buffer is only needed within this pass.
-    depth_attachment.setStoreAction(MTLStoreAction::DontCare);
+    depth_attachment.setStoreAction(
+        if depth_texture.storageMode() == MTLStorageMode::Memoryless {
+            MTLStoreAction::DontCare
+        } else {
+            MTLStoreAction::Store
+        },
+    );
 
     let command_encoder = command_buffer
         .renderCommandEncoderWithDescriptor(&render_pass_descriptor)
@@ -1354,6 +1589,20 @@ fn new_command_encoder_for_texture(
         znear: 0.0,
         zfar: 1.0,
     });
+    // SAFETY: Metal copies both values, which match every vertex shader's
+    // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
+    unsafe {
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(&viewport_size).cast(),
+            mem::size_of_val(&viewport_size),
+            GlobalInputIndex::ViewportSize as usize,
+        );
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(&depth_scale).cast(),
+            mem::size_of_val(&depth_scale),
+            GlobalInputIndex::DepthScale as usize,
+        );
+    }
     Ok(command_encoder)
 }
 
@@ -1455,6 +1704,7 @@ struct InstanceBindings {
     polychrome_sprites: InstanceBinding,
     surfaces: InstanceBinding,
     native_views: InstanceBinding,
+    backdrop_blurs: InstanceBinding,
 }
 
 fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
@@ -1483,6 +1733,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
                 content_mask: native_view.content_mask,
             }
         }))?,
+        backdrop_blurs: writer.write(&scene.backdrop_blurs)?,
     })
 }
 
@@ -1660,6 +1911,14 @@ enum SurfaceInputIndex {
     TextureSize = 3,
     YTexture = 4,
     CbCrTexture = 5,
+}
+
+#[repr(C)]
+enum BackdropBlurInputIndex {
+    Blurs = 2,
+    ViewportSize = 3,
+    SourceTexture = 4,
+    SharpTexture = 5,
 }
 
 #[repr(C)]

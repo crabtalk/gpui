@@ -65,6 +65,8 @@ mod apple_build {
             "AtlasTile".into(),
             "GlobalInputIndex".into(),
             "PathTileInputIndex".into(),
+            "BackdropBlur".into(),
+            "BackdropBlurInputIndex".into(),
             "PathTile".into(),
             "PathCurve".into(),
             "PathPaint".into(),
