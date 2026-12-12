@@ -159,6 +159,8 @@ best starting point for new applications:
   `close` closes the window and returns to headless mode.
 - `layer_shell` demonstrates Linux layer-shell windows.
 - `list_example` demonstrates bottom-aligned list state and scrollbar behavior.
+- `native_material` composites platform glass, a popover material and a glass
+  group among a window's GPUI drawing on macOS.
 - `native_view` composites a live `WKWebView` into a GPUI window on macOS and
   exercises focus, keyboard and mouse routing between it and GPUI content.
 - `native_view_appkit_field` checks that an AppKit text field outside GPUI

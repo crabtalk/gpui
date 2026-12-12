@@ -1903,6 +1903,11 @@ impl PaintedPath {
         }
     }
 
+    /// The path's place among the scene's draw orders.
+    pub fn order(&self) -> DrawOrder {
+        self.order
+    }
+
     pub fn tile_count(&self) -> usize {
         self.tiles.tiles().len()
     }

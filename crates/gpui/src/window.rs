@@ -5812,6 +5812,12 @@ impl Window {
         Ok(result)
     }
 
+    /// Why the platform refused to composite the last frame's materials, which
+    /// it then drew without them; `None` when it composited them.
+    pub fn composition_error(&self) -> Option<String> {
+        self.platform_window.composition_error()
+    }
+
     /// The materials in the most recently rendered frame, cached views'
     /// replayed paint included, in the order they were painted.
     pub fn native_materials(&self) -> &[crate::native_material::NativeMaterial] {

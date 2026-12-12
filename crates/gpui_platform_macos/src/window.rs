@@ -50,6 +50,7 @@ use objc2_app_kit::{
     NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
+use objc2_quartz_core::CATransaction;
 use objc2_foundation::{
     NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
     NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger, NSURL,
@@ -74,6 +75,7 @@ use std::{
     time::Duration,
 };
 
+mod materials;
 mod native_views;
 
 const WINDOW_STATE_IVAR: &CStr = c"windowState";
@@ -675,6 +677,10 @@ struct MacWindowState {
     blurred_view: Option<*mut AnyObject>,
     background_appearance: WindowBackgroundAppearance,
     background_blur: Option<f64>,
+    /// The views a frame's materials are composited in, once one has had any.
+    materials: Option<materials::Materials>,
+    /// Why the last frame's materials weren't composited.
+    composition_error: Option<String>,
     /// Set from `WindowParams::show` and taken by the first `draw`, which
     /// orders the window front; `Some(true)` also makes it key.
     pending_show: Option<bool>,
@@ -1202,6 +1208,8 @@ impl MacWindow {
                     blurred_view: None,
                     background_appearance: WindowBackgroundAppearance::Opaque,
                     background_blur: None,
+                    materials: None,
+                    composition_error: None,
                     pending_show: None,
                     cursor_style: CursorStyle::Arrow,
                     cursor_visible,
@@ -1556,6 +1564,67 @@ fn perform_on_main_run_loop(f: impl FnOnce() + 'static) {
             performInModes: &*modes,
             block: &*block
         ];
+    }
+}
+
+impl MacWindow {
+    /// Draws a frame with materials through the composition, or, where it is
+    /// refused, all in the window's own layer.
+    fn draw_materials(&self, this: &mut MacWindowState, scene: &gpui::Scene) {
+        // SAFETY: the window state owns its GPUI view, used on the main thread.
+        let gpui_view = unsafe { this.native_view.cast::<NSView>().as_ref() };
+        if this.materials.is_none()
+            && let Some(mtm) = MainThreadMarker::new()
+        {
+            this.materials = Some(materials::Materials::new(
+                gpui_view,
+                self.frame_requester(this),
+                mtm,
+            ));
+        }
+        let scale = this.scale_factor();
+        let Some(materials) = this.materials.as_mut() else {
+            this.renderer.draw(scene);
+            return;
+        };
+        match materials.draw(gpui_view, &mut this.renderer, scene, scale) {
+            Ok(()) => this.composition_error = None,
+            Err(error) => {
+                log::error!("refused to composite materials: {error:#}");
+                materials.clear();
+                this.composition_error = Some(format!("{error:#}"));
+                this.renderer.draw(scene);
+            }
+        }
+    }
+
+    /// Asks for a frame, once for any number of calls before it runs.
+    fn frame_requester(&self, this: &MacWindowState) -> Rc<dyn Fn()> {
+        let state = Rc::downgrade(&self.0);
+        let executor = this.foreground_executor.clone();
+        let pending = Rc::new(Cell::new(false));
+        Rc::new(move || {
+            if pending.replace(true) {
+                return;
+            }
+            let (state, pending) = (state.clone(), pending.clone());
+            executor
+                .spawn(async move {
+                    pending.set(false);
+                    let Some(state) = state.upgrade() else {
+                        return;
+                    };
+                    let callback = state.lock().request_frame_callback.take();
+                    if let Some(mut callback) = callback {
+                        callback(RequestFrameOptions {
+                            force_render: true,
+                            ..Default::default()
+                        });
+                        state.lock().request_frame_callback = Some(callback);
+                    }
+                })
+                .detach();
+        })
     }
 }
 
@@ -2296,16 +2365,35 @@ impl PlatformWindow for MacWindow {
             view_link.did_present();
         }
         let mut this = self.0.lock();
+        // Committing a transaction flushes AppKit's display cycle, which calls
+        // back into the window state, so the layers changed under the lock are
+        // committed once it is released.
+        let composites = this.materials.is_some() || !scene.native_materials.is_empty();
+        if composites {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+        }
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
-        this.renderer.draw(scene);
+        if scene.native_materials.is_empty() {
+            if let Some(materials) = &mut this.materials {
+                materials.clear();
+            }
+            this.composition_error = None;
+            this.renderer.draw(scene);
+        } else {
+            self.draw_materials(&mut this, scene);
+        }
         let pending_show = this
             .pending_show
             .take()
             .map(|focus| (focus, this.native_window));
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
+        if composites {
+            CATransaction::commit();
+        }
         if let Some((focus, native_window)) = pending_show {
             unsafe {
                 if focus {
@@ -2352,6 +2440,14 @@ impl PlatformWindow for MacWindow {
         if let Some(view_link) = &self.2 {
             view_link.wake();
         }
+    }
+
+    fn native_surfaces(&self) -> gpui::native_material::NativeSurfaces {
+        gpui::native_material::NativeSurfaces { materials: true }
+    }
+
+    fn composition_error(&self) -> Option<String> {
+        self.0.lock().composition_error.clone()
     }
 
     fn awaits_first_frame(&self) -> bool {

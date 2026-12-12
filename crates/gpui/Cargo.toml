@@ -215,6 +215,10 @@ ignored = [
 ]
 
 [[example]]
+name = "native_material"
+path = "examples/native_material.rs"
+
+[[example]]
 name = "native_view"
 path = "examples/native_view.rs"
 

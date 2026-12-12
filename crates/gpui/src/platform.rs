@@ -1399,6 +1399,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn schedule_frame(&self) {}
     /// Whether the window shows itself only once a frame has been drawn to
     /// it, which GPUI then draws as soon as the window opens.
+    /// Why the platform refused to composite the last frame's materials, which
+    /// it then drew without them; `None` when it composited them.
+    fn composition_error(&self) -> Option<String> {
+        None
+    }
     /// What the window can host among its GPUI drawing.
     fn native_surfaces(&self) -> crate::native_material::NativeSurfaces {
         crate::native_material::NativeSurfaces::default()
