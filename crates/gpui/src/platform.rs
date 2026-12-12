@@ -1921,6 +1921,32 @@ pub trait PlatformAtlas {
     fn contains(&self, _key: &AtlasKey) -> bool {
         false
     }
+
+    /// The adapter this atlas renders on, or `None` where it cannot import
+    /// shared textures.
+    #[cfg(target_os = "windows")]
+    fn shared_texture_adapter(&self) -> Option<crate::external_image::DxgiAdapterId> {
+        None
+    }
+
+    /// Queues a copy of `source`, from `origin` in it, into `region` of the
+    /// tile `key` names, in the tile's device pixels. `complete` runs once,
+    /// outside the atlas's lock, after the GPU has finished reading `source`,
+    /// including when the copy is refused. `false` means there is no such tile.
+    #[cfg(target_os = "windows")]
+    fn update_tile(
+        &self,
+        _key: &AtlasKey,
+        _region: Bounds<DevicePixels>,
+        _source: crate::external_image::SharedTexture<'_>,
+        _origin: Point<DevicePixels>,
+        complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<bool> {
+        if let Some(complete) = complete {
+            complete();
+        }
+        Ok(false)
+    }
 }
 
 #[doc(hidden)]
@@ -1974,6 +2000,10 @@ impl<Backend> AtlasState<Backend> {
 
     pub fn contains(&self, key: &AtlasKey) -> bool {
         self.tiles_by_key.contains_key(key)
+    }
+
+    pub fn tile(&self, key: &AtlasKey) -> Option<AtlasTile> {
+        self.tiles_by_key.get(key).copied()
     }
 
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {

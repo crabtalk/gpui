@@ -39,6 +39,15 @@ pub struct RenderImageParams {
     pub frame_index: usize,
 }
 
+impl From<(&RenderImage, usize)> for RenderImageParams {
+    fn from((image, frame_index): (&RenderImage, usize)) -> Self {
+        Self {
+            image_id: image.id,
+            frame_index,
+        }
+    }
+}
+
 /// A cached and processed image, in BGRA format
 pub struct RenderImage {
     /// The ID associated with this image
@@ -71,6 +80,19 @@ impl RenderImage {
             scale_factor: 1.0,
             data: data.into(),
         }
+    }
+
+    /// A transparent image of `size`, for frames copied into the atlas from
+    /// elsewhere.
+    pub fn blank(size: Size<DevicePixels>) -> Result<Self> {
+        anyhow::ensure!(
+            size.width.0 > 0 && size.height.0 > 0,
+            "a blank image must not be empty"
+        );
+        Ok(Self::new([Frame::new(image::RgbaImage::new(
+            size.width.0 as u32,
+            size.height.0 as u32,
+        ))]))
     }
 
     /// Convert this image into a byte slice.

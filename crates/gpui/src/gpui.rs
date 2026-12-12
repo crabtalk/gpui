@@ -21,6 +21,8 @@ pub extern crate subsecond;
 extern crate self as gpui;
 
 pub mod colors;
+#[cfg(target_os = "windows")]
+pub mod external_image;
 pub mod prelude;
 pub mod profiler;
 

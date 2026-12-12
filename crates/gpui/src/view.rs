@@ -1,14 +1,13 @@
 use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, AvailableSpace, Bounds, ContentMask, Context,
     Element, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size, Style,
+    LayoutId, PaintIndex, Pixels, Point, PrepaintStateIndex, Render, RenderOnce, Size, Style,
     StyleRefinement, TextStyle, WeakEntity,
 };
 use crate::{Empty, Window};
 use anyhow::Result;
 use gpui_util::collections::FxHashSet;
 use refineable::Refineable;
-use std::mem;
 use std::{
     any::{TypeId, type_name},
     fmt,
@@ -45,6 +44,13 @@ impl AnyView {
     /// (or [Window::refresh] is called, which ignores caching).
     pub fn cached(self, style: StyleRefinement) -> ViewElement<AnyView> {
         self.into_element().cached(style)
+    }
+
+    /// Like [`Self::cached`], clipped to its bounds, and replayed where it
+    /// moves to without rendering again while it paints nothing that takes
+    /// input or records a position.
+    pub fn cached_movable(self, style: StyleRefinement) -> ViewElement<AnyView> {
+        self.into_element().cached_movable(style)
     }
 
     /// Convert this to a weak handle.
@@ -258,6 +264,14 @@ impl<T: Render> Entity<T> {
     pub fn cached(self, style: StyleRefinement) -> ViewElement<Entity<T>> {
         ViewElement::with_type_name(self, type_name::<T>()).cached(style)
     }
+
+    /// Like [`Self::cached`], clipped to its bounds, and replayed where it
+    /// moves to without rendering again while it paints nothing that takes
+    /// input or records a position.
+    #[track_caller]
+    pub fn cached_movable(self, style: StyleRefinement) -> ViewElement<Entity<T>> {
+        ViewElement::with_type_name(self, type_name::<T>()).cached_movable(style)
+    }
 }
 
 /// The element type for [`View`] implementations. Wraps a `View` and hooks it
@@ -267,6 +281,7 @@ pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
     cached_style: Option<StyleRefinement>,
+    movable: bool,
     #[cfg(feature = "profiler")]
     view_type_name: &'static str,
     #[cfg(debug_assertions)]
@@ -289,6 +304,7 @@ impl<V: View> ViewElement<V> {
         ViewElement {
             entity_id,
             cached_style: None,
+            movable: false,
             #[cfg(feature = "profiler")]
             view_type_name,
             view: Some(view),
@@ -310,15 +326,52 @@ impl<V: View> ViewElement<V> {
         self.cached_style = Some(style);
         self
     }
+
+    /// [`Self::cached`], movable. Crate-private for the same reason.
+    pub(crate) fn cached_movable(mut self, style: StyleRefinement) -> Self {
+        self.cached_style = Some(style);
+        self.movable = true;
+        self
+    }
 }
 
-struct ViewElementState {
+pub(crate) struct ViewElementState {
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
     cache_key: ViewElementCacheKey,
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
+    /// How far the view moved since its paint was recorded, which a reused
+    /// paint is replayed by.
+    translation: Point<Pixels>,
+}
+
+impl ViewElementState {
+    /// Follows a reused prepaint range the view was drawn in to the next frame.
+    pub(crate) fn rebase_prepaint(
+        &mut self,
+        previous: &PrepaintStateIndex,
+        next: &PrepaintStateIndex,
+    ) {
+        self.prepaint_range.start.rebase(previous, next);
+        self.prepaint_range.end.rebase(previous, next);
+    }
+
+    /// Follows a reused paint range the view was drawn in to the next frame,
+    /// where it was replayed `offset` away.
+    pub(crate) fn rebase_paint(
+        &mut self,
+        previous: &PaintIndex,
+        next: &PaintIndex,
+        offset: Point<Pixels>,
+    ) {
+        self.paint_range.start.rebase(previous, next);
+        self.paint_range.end.rebase(previous, next);
+        self.cache_key.bounds.origin += offset;
+        self.cache_key.content_mask.bounds.origin += offset;
+        self.translation = Point::default();
+    }
 }
 
 struct ViewElementCacheKey {
@@ -327,24 +380,29 @@ struct ViewElementCacheKey {
     text_style: TextStyle,
     rem_size: Pixels,
     opacity: f32,
+    scale_factor: f32,
+    movable: bool,
 }
 
 impl ViewElementCacheKey {
-    /// Opacity is compared by bits so that a NaN opacity still matches itself and the view keeps
-    /// using its cache.
-    fn matches(&self, other: &Self) -> bool {
+    /// Whether a view drawn under `self` paints the same under `other`,
+    /// wherever it is placed. Opacity is compared by bits so that a NaN
+    /// opacity still matches itself and the view keeps using its cache.
+    fn paints_alike(&self, other: &Self) -> bool {
         let Self {
-            bounds,
-            content_mask,
+            bounds: _,
+            content_mask: _,
             text_style,
             rem_size,
             opacity,
+            scale_factor,
+            movable,
         } = self;
-        *bounds == other.bounds
-            && *content_mask == other.content_mask
-            && *text_style == other.text_style
+        *text_style == other.text_style
             && *rem_size == other.rem_size
             && opacity.to_bits() == other.opacity.to_bits()
+            && *scale_factor == other.scale_factor
+            && *movable == other.movable
     }
 }
 
@@ -433,6 +491,7 @@ impl<V: View> Element for ViewElement<V> {
                 entity_id,
                 global_id,
                 bounds,
+                self.movable,
                 element,
                 window,
                 cx,
@@ -540,6 +599,7 @@ fn prepaint_view(
     entity_id: EntityId,
     global_id: Option<&GlobalElementId>,
     bounds: Bounds<Pixels>,
+    movable: bool,
     element: &mut Option<AnyElement>,
     window: &mut Window,
     cx: &mut App,
@@ -561,13 +621,30 @@ fn prepaint_view(
                     text_style: window.text_style(),
                     rem_size: window.rem_size(),
                     opacity: window.element_opacity(),
+                    scale_factor: window.scale_factor(),
+                    movable,
                 };
 
                 if let Some(mut element_state) = element_state
-                    && element_state.cache_key.matches(&cache_key)
+                    && element_state.cache_key.paints_alike(&cache_key)
+                    && (element_state.cache_key.bounds == cache_key.bounds
+                        && element_state.cache_key.content_mask == cache_key.content_mask
+                        || movable
+                            && window.can_move_cached_view(
+                                &element_state.prepaint_range,
+                                &element_state.paint_range,
+                                element_state.cache_key.content_mask,
+                                element_state.cache_key.bounds,
+                                cache_key.content_mask,
+                                cache_key.bounds,
+                            ))
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
                 {
+                    element_state.translation =
+                        bounds.origin - element_state.cache_key.bounds.origin;
+                    element_state.cache_key.bounds = cache_key.bounds;
+                    element_state.cache_key.content_mask = cache_key.content_mask;
                     let prepaint_start = window.prepaint_index();
                     window.reuse_prepaint(element_state.prepaint_range.clone());
                     cx.entities
@@ -578,21 +655,22 @@ fn prepaint_view(
                     return (None, element_state);
                 }
 
-                let refreshing = mem::replace(&mut window.refreshing, true);
                 let prepaint_start = window.prepaint_index();
                 let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                     let mut element = render(window, cx);
                     element.layout_as_root(Size::<AvailableSpace>::from(bounds.size), window, cx);
-                    element.prepaint_at(bounds.origin, window, cx);
+                    window.with_content_mask(movable.then_some(ContentMask { bounds }), |window| {
+                        element.prepaint_at(bounds.origin, window, cx);
+                    });
                     element
                 });
 
                 let prepaint_end = window.prepaint_index();
-                window.refreshing = refreshing;
 
                 (
                     Some(element),
                     ViewElementState {
+                        translation: Point::default(),
                         accessed_entities,
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
@@ -643,14 +721,19 @@ fn paint_view(
                     // actually painted, and output replayed under a different opacity is
                     // redrawn on the next frame.
                     if let Some(element) = element {
-                        let refreshing = mem::replace(&mut window.refreshing, true);
-                        let ((), accessed_entities) =
-                            cx.detect_accessed_entities(|cx| element.paint(window, cx));
+                        let mask = element_state.cache_key.movable.then_some(ContentMask {
+                            bounds: element_state.cache_key.bounds,
+                        });
+                        let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
+                            window.with_content_mask(mask, |window| element.paint(window, cx))
+                        });
                         element_state.accessed_entities.extend(accessed_entities);
-                        window.refreshing = refreshing;
                         element_state.cache_key.opacity = opacity;
                     } else {
-                        window.reuse_paint(element_state.paint_range.clone());
+                        window.reuse_paint_translated(
+                            element_state.paint_range.clone(),
+                            element_state.translation,
+                        );
                         if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
                             window.request_animation_frame();
                         }

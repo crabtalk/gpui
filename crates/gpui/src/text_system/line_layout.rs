@@ -703,6 +703,17 @@ pub(crate) struct LineLayoutIndex {
     wrapped_lines_index: usize,
 }
 
+impl LineLayoutIndex {
+    /// Moves an index recorded at or after `previous` to where the same
+    /// position falls relative to `next`.
+    pub(crate) fn rebase(&mut self, previous: &Self, next: &Self) {
+        self.lines_index = next.lines_index + (self.lines_index - previous.lines_index);
+        self.wrapped_lines_index =
+            next.wrapped_lines_index + (self.wrapped_lines_index - previous.wrapped_lines_index);
+        self.font_generation = next.font_generation;
+    }
+}
+
 impl LineLayoutCache {
     pub fn new(
         platform_text_system: Arc<dyn PlatformTextSystem>,

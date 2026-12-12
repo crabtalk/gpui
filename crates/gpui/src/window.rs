@@ -6,6 +6,7 @@ use crate::Inspector;
 use crate::profiler;
 use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
+use crate::view::ViewElementState;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
@@ -1095,6 +1096,50 @@ pub(crate) struct PaintIndex {
     painted_images_index: usize,
 }
 
+impl PrepaintStateIndex {
+    /// Moves an index recorded at or after `previous` in one frame to where
+    /// the same position falls after `next` in the frame that reuses it.
+    pub(crate) fn rebase(&mut self, previous: &Self, next: &Self) {
+        self.hitboxes_index = next.hitboxes_index + (self.hitboxes_index - previous.hitboxes_index);
+        self.tooltips_index = next.tooltips_index + (self.tooltips_index - previous.tooltips_index);
+        self.deferred_draws_index =
+            next.deferred_draws_index + (self.deferred_draws_index - previous.deferred_draws_index);
+        self.dispatch_tree_index =
+            next.dispatch_tree_index + (self.dispatch_tree_index - previous.dispatch_tree_index);
+        self.accessed_element_states_index = next.accessed_element_states_index
+            + (self.accessed_element_states_index - previous.accessed_element_states_index);
+        self.line_layout_index
+            .rebase(&previous.line_layout_index, &next.line_layout_index);
+    }
+}
+
+impl PaintIndex {
+    /// Moves an index recorded at or after `previous` in one frame to where
+    /// the same position falls after `next` in the frame that reuses it.
+    pub(crate) fn rebase(&mut self, previous: &Self, next: &Self) {
+        self.scene_index = next.scene_index + (self.scene_index - previous.scene_index);
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.debug_bounds_index =
+                next.debug_bounds_index + (self.debug_bounds_index - previous.debug_bounds_index);
+        }
+        self.mouse_listeners_index = next.mouse_listeners_index
+            + (self.mouse_listeners_index - previous.mouse_listeners_index);
+        self.input_handlers_index =
+            next.input_handlers_index + (self.input_handlers_index - previous.input_handlers_index);
+        self.cursor_styles_index =
+            next.cursor_styles_index + (self.cursor_styles_index - previous.cursor_styles_index);
+        self.accessed_element_states_index = next.accessed_element_states_index
+            + (self.accessed_element_states_index - previous.accessed_element_states_index);
+        self.tab_handle_index =
+            next.tab_handle_index + (self.tab_handle_index - previous.tab_handle_index);
+        self.line_layout_index
+            .rebase(&previous.line_layout_index, &next.line_layout_index);
+        self.painted_images_index =
+            next.painted_images_index + (self.painted_images_index - previous.painted_images_index);
+    }
+}
+
 impl Frame {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn record_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
@@ -1531,7 +1576,9 @@ pub struct Window {
     pub(crate) display_observers: SingleSubscriberSet<AnyObserver>,
     is_resizable: bool,
     is_minimizable: bool,
-    sprite_atlas: Arc<dyn PlatformAtlas>,
+    /// The atlas the window's sprites are drawn from. Replaced when the
+    /// window's GPU device is.
+    pub sprite_atlas: Arc<dyn PlatformAtlas>,
     image_atlas_cache: WindowImageAtlasCache,
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
@@ -4830,7 +4877,68 @@ impl Window {
         }
     }
 
+    /// Calls `rebase` on the state of every cached view drawn inside `range`
+    /// of the rendered frame's element states, so a reused range carries the
+    /// views inside it to the next frame.
+    fn rebase_cached_views(
+        &mut self,
+        range: Range<usize>,
+        mut rebase: impl FnMut(&mut ViewElementState),
+    ) {
+        let mut rebased = FxHashSet::default();
+        for key in &self.rendered_frame.accessed_element_states[range] {
+            if key.1 == TypeId::of::<ViewElementState>()
+                && rebased.insert(key)
+                && let Some(state) = self
+                    .rendered_frame
+                    .element_states
+                    .get_mut(key)
+                    .and_then(|state| state.inner.downcast_mut::<Option<ViewElementState>>())
+                    .and_then(Option::as_mut)
+            {
+                rebase(state);
+            }
+        }
+    }
+
+    /// Whether a cached view's last drawing can be replayed at `next` rather
+    /// than drawn again: same size, unclipped at both places, moved
+    /// by whole device pixels, and with nothing in its ranges that records a
+    /// position or reacts to input.
+    pub(crate) fn can_move_cached_view(
+        &self,
+        prepaint: &Range<PrepaintStateIndex>,
+        paint: &Range<PaintIndex>,
+        previous: ContentMask<Pixels>,
+        previous_bounds: Bounds<Pixels>,
+        next: ContentMask<Pixels>,
+        next_bounds: Bounds<Pixels>,
+    ) -> bool {
+        let delta = (next_bounds.origin - previous_bounds.origin).scale(self.scale_factor());
+        previous_bounds.size == next_bounds.size
+            && previous.bounds.intersect(&previous_bounds) == previous_bounds
+            && next.bounds.intersect(&next_bounds) == next_bounds
+            && delta.x.0.fract() == 0.
+            && delta.y.0.fract() == 0.
+            && prepaint.start.hitboxes_index == prepaint.end.hitboxes_index
+            && prepaint.start.tooltips_index == prepaint.end.tooltips_index
+            && prepaint.start.deferred_draws_index == prepaint.end.deferred_draws_index
+            && paint.start.mouse_listeners_index == paint.end.mouse_listeners_index
+            && paint.start.input_handlers_index == paint.end.input_handlers_index
+            && paint.start.cursor_styles_index == paint.end.cursor_styles_index
+            && paint.start.tab_handle_index == paint.end.tab_handle_index
+            && self
+                .rendered_frame
+                .scene
+                .can_translate(paint.start.scene_index..paint.end.scene_index)
+    }
+
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+        let next = self.prepaint_index();
+        self.rebase_cached_views(
+            range.start.accessed_element_states_index..range.end.accessed_element_states_index,
+            |state| state.rebase_prepaint(&range.start, &next),
+        );
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -4898,13 +5006,31 @@ impl Window {
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        self.reuse_paint_translated(range, Point::default());
+    }
+
+    /// Replays a range of the rendered frame's paint `offset` away from where
+    /// it was painted. A range moved by a nonzero `offset` must have passed
+    /// [`Self::can_move_cached_view`].
+    pub(crate) fn reuse_paint_translated(
+        &mut self,
+        range: Range<PaintIndex>,
+        offset: Point<Pixels>,
+    ) {
+        let next = self.paint_index();
+        self.rebase_cached_views(
+            range.start.accessed_element_states_index..range.end.accessed_element_states_index,
+            |state| state.rebase_paint(&range.start, &next, offset),
+        );
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
             [range.start.debug_bounds_index..range.end.debug_bounds_index]
         {
-            self.next_frame
-                .record_debug_bounds(selector.clone(), *bounds);
+            self.next_frame.record_debug_bounds(
+                selector.clone(),
+                Bounds::new(bounds.origin + offset, bounds.size),
+            );
         }
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
@@ -4937,9 +5063,10 @@ impl Window {
 
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
-        self.next_frame.scene.replay(
+        self.next_frame.scene.replay_translated(
             range.start.scene_index..range.end.scene_index,
             &self.rendered_frame.scene,
+            offset.scale(self.scale_factor()),
         );
         self.next_frame.painted_images.extend_from_slice(
             &self.rendered_frame.painted_images
@@ -5968,6 +6095,47 @@ impl Window {
         }
 
         Ok(())
+    }
+
+    /// Puts `data`'s frame in the window's atlas from its own pixels unless a
+    /// tile is there for it already. `true` means a tile was made.
+    pub fn insert_image(&mut self, data: &RenderImage, frame_index: usize) -> Result<bool> {
+        let size = data.size(frame_index);
+        let bytes = data
+            .as_bytes(frame_index)
+            .context("image has no such frame")?;
+        let mut created = false;
+        self.sprite_atlas.get_or_insert_with(
+            AtlasKey::from(RenderImageParams::from((data, frame_index))),
+            &mut || {
+                created = true;
+                Ok(Some((size, Cow::Borrowed(bytes))))
+            },
+        )?;
+        Ok(created)
+    }
+
+    /// Copies `source`, from `origin` in it, into `region` of the tile that
+    /// holds `data`'s frame, in device pixels. See
+    /// [`PlatformAtlas::update_tile`] for when `complete` runs. `false` means
+    /// the frame has no tile.
+    #[cfg(target_os = "windows")]
+    pub fn update_image(
+        &mut self,
+        data: &RenderImage,
+        frame_index: usize,
+        region: Bounds<DevicePixels>,
+        source: crate::external_image::SharedTexture<'_>,
+        origin: Point<DevicePixels>,
+        complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<bool> {
+        self.sprite_atlas.update_tile(
+            &AtlasKey::from(RenderImageParams::from((data, frame_index))),
+            region,
+            source,
+            origin,
+            complete,
+        )
     }
 
     /// Paint an image into the scene for the next frame at the current z-index.

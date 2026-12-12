@@ -1,19 +1,32 @@
+use anyhow::{Context as _, Result, anyhow, ensure};
 use etagere::AtlasAllocator;
 use parking_lot::Mutex;
-use windows::Win32::Graphics::{
-    Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-        ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
+use std::{os::windows::io::AsRawHandle as _, sync::mpsc, thread, time::Duration};
+use windows::{
+    Win32::{
+        Foundation::HANDLE,
+        Graphics::{
+            Direct3D11::{
+                D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_FENCE_FLAG_NONE, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Device5, ID3D11DeviceContext,
+                ID3D11DeviceContext4, ID3D11Fence, ID3D11ShaderResourceView, ID3D11Texture2D,
+            },
+            Dxgi::{
+                Common::{
+                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+                    DXGI_SAMPLE_DESC,
+                },
+                IDXGIDevice,
+            },
+        },
     },
-    Dxgi::Common::{
-        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-        DXGI_SAMPLE_DESC,
-    },
+    core::Interface as _,
 };
 
 use gpui::{
     AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
     AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
+    external_image::{DxgiAdapterId, SharedTexture},
 };
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
@@ -41,6 +54,8 @@ pub(crate) struct DirectXAtlas {
 struct DirectXAtlasTextures {
     device: ID3D11Device,
     device_context: ID3D11DeviceContext,
+    /// Made on the first shared-texture copy.
+    completion: Option<Completion>,
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
@@ -63,6 +78,7 @@ impl DirectXAtlas {
         let state = AtlasState::new(DirectXAtlasTextures {
             device: device.clone(),
             device_context: device_context.clone(),
+            completion: None,
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
@@ -95,6 +111,7 @@ impl DirectXAtlas {
         self.state.lock().clear(|textures| {
             textures.device = device.clone();
             textures.device_context = device_context.clone();
+            textures.completion = None;
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
@@ -127,6 +144,130 @@ impl PlatformAtlas for DirectXAtlas {
 
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
+    }
+
+    fn shared_texture_adapter(&self) -> Option<DxgiAdapterId> {
+        let lock = self.state.lock();
+        lock.backend.device.cast::<ID3D11Device5>().ok()?;
+        lock.backend
+            .device_context
+            .cast::<ID3D11DeviceContext4>()
+            .ok()?;
+        let device: IDXGIDevice = lock.backend.device.cast().ok()?;
+        let description = unsafe { device.GetAdapter().ok()?.GetDesc().ok()? };
+        Some(DxgiAdapterId {
+            low: description.AdapterLuid.LowPart,
+            high: description.AdapterLuid.HighPart,
+        })
+    }
+
+    fn update_tile(
+        &self,
+        key: &AtlasKey,
+        region: Bounds<DevicePixels>,
+        source: SharedTexture<'_>,
+        origin: Point<DevicePixels>,
+        complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<bool> {
+        let mut lock = self.state.lock();
+        if lock.backend.completion.is_none() {
+            match Completion::new(&lock.backend.device, &lock.backend.device_context) {
+                Ok(completion) => lock.backend.completion = Some(completion),
+                Err(error) => {
+                    drop(lock);
+                    if let Some(complete) = complete {
+                        complete();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let mut read = Vec::new();
+        let copied = (|| -> Result<bool> {
+            let Some(tile) = lock.tile(key) else {
+                return Ok(false);
+            };
+            ensure!(
+                region.origin.x.0 >= 0
+                    && region.origin.y.0 >= 0
+                    && region.size.width.0 > 0
+                    && region.size.height.0 > 0
+                    && i64::from(region.origin.x.0) + i64::from(region.size.width.0)
+                        <= i64::from(tile.bounds.size.width.0)
+                    && i64::from(region.origin.y.0) + i64::from(region.size.height.0)
+                        <= i64::from(tile.bounds.size.height.0),
+                "the copy lies outside its tile"
+            );
+            let texture = lock
+                .backend
+                .texture(tile.texture_id)
+                .context("the tile's texture was evicted")?;
+            ensure!(
+                texture.bytes_per_pixel == 4
+                    && tile.texture_id.kind == AtlasTextureKind::Polychrome,
+                "shared textures are copied into BGRA tiles only"
+            );
+            let device: ID3D11Device5 = lock.backend.device.cast()?;
+            let context: ID3D11DeviceContext4 = lock.backend.device_context.cast()?;
+            let shared: ID3D11Texture2D =
+                unsafe { device.OpenSharedResource1(HANDLE(source.resource.as_raw_handle()))? };
+            let mut fence: Option<ID3D11Fence> = None;
+            unsafe {
+                device.OpenSharedFence(HANDLE(source.fence.as_raw_handle()), &mut fence)?;
+            }
+            let fence = fence.context("the shared fence could not be opened")?;
+            let mut description = D3D11_TEXTURE2D_DESC::default();
+            unsafe {
+                shared.GetDesc(&mut description);
+            }
+            ensure!(
+                description.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+                    && description.ArraySize == 1
+                    && description.MipLevels == 1
+                    && description.SampleDesc.Count == 1,
+                "a shared texture must be single-layer BGRA8"
+            );
+            ensure!(
+                origin.x.0 >= 0
+                    && origin.y.0 >= 0
+                    && i64::from(origin.x.0) + i64::from(region.size.width.0)
+                        <= i64::from(description.Width)
+                    && i64::from(origin.y.0) + i64::from(region.size.height.0)
+                        <= i64::from(description.Height),
+                "the copy lies outside the shared texture"
+            );
+            let target = Bounds::new(tile.bounds.origin + region.origin, region.size);
+            unsafe {
+                context.Wait(&fence, source.value)?;
+                context.CopySubresourceRegion(
+                    &texture.texture,
+                    0,
+                    target.origin.x.0 as u32,
+                    target.origin.y.0 as u32,
+                    0,
+                    &shared,
+                    0,
+                    Some(&D3D11_BOX {
+                        left: origin.x.0 as u32,
+                        top: origin.y.0 as u32,
+                        front: 0,
+                        right: (origin.x.0 + region.size.width.0) as u32,
+                        bottom: (origin.y.0 + region.size.height.0) as u32,
+                        back: 1,
+                    }),
+                );
+            }
+            read.push(shared);
+            read.push(texture.texture.clone());
+            Ok(true)
+        })();
+        let completion = lock
+            .backend
+            .completion
+            .as_mut()
+            .context("the GPU completion queue is gone")?;
+        let retired = completion.retire(read, complete);
+        copied.and_then(|copied| retired.map(|()| copied))
     }
 }
 
@@ -388,6 +529,83 @@ impl DirectXAtlasTexture {
 
     fn is_unreferenced(&mut self) -> bool {
         self.live_atlas_keys == 0
+    }
+}
+
+/// A copy queued on the GPU, and what it reads until the GPU is past it.
+struct Pending {
+    value: u64,
+    _read: Vec<ID3D11Texture2D>,
+    complete: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// Runs each copy's completion on its own thread once the GPU has passed the
+/// fence value signalled after that copy, or once the device is removed.
+struct Completion {
+    fence: ID3D11Fence,
+    context: ID3D11DeviceContext4,
+    value: u64,
+    sender: mpsc::Sender<Pending>,
+}
+
+impl Completion {
+    fn new(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<Self> {
+        let device5: ID3D11Device5 = device.cast()?;
+        let context: ID3D11DeviceContext4 = context.cast()?;
+        let mut fence: Option<ID3D11Fence> = None;
+        unsafe {
+            device5.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut fence)?;
+        }
+        let fence = fence.context("the GPU completion fence could not be made")?;
+        let (sender, receiver) = mpsc::channel::<Pending>();
+        let completed = fence.clone();
+        let device = device.clone();
+        thread::Builder::new()
+            .name("gpui-d3d11-completion".into())
+            .spawn(move || {
+                for pending in receiver {
+                    while unsafe { completed.GetCompletedValue() } < pending.value
+                        && unsafe { device.GetDeviceRemovedReason() }.is_ok()
+                    {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    if let Some(complete) = pending.complete {
+                        complete();
+                    }
+                }
+            })?;
+        Ok(Self {
+            fence,
+            context,
+            value: 0,
+            sender,
+        })
+    }
+
+    fn retire(
+        &mut self,
+        read: Vec<ID3D11Texture2D>,
+        complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<()> {
+        self.value = self
+            .value
+            .checked_add(1)
+            .context("the GPU completion fence is exhausted")?;
+        let signal = unsafe { self.context.Signal(&self.fence, self.value) };
+        unsafe {
+            self.context.Flush();
+        }
+        // A failed signal still queues the completion: it runs once the device
+        // is removed, never while earlier copies may still read the texture.
+        self.sender
+            .send(Pending {
+                value: self.value,
+                _read: read,
+                complete,
+            })
+            .map_err(|_| anyhow!("the GPU completion thread stopped"))?;
+        signal?;
+        Ok(())
     }
 }
 

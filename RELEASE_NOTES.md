@@ -50,6 +50,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Build, read, and act on the accessibility tree from inside the application without a connected screen reader.
 - gpui: Expose long-press callbacks on elements and the platform's horizontal size class on windows.
 - gpui_platform_ios: Allow apps to pin window appearance. The status bar follows the window appearance by default.
+- gpui: Add `Entity::cached_movable` and `AnyView::cached_movable`: a cached view clipped to its bounds that is replayed where it moves to, without rendering again, while it paints nothing that takes input or records a position.
+- gpui_renderer_d3d11: Copy shared D3D11 textures into a window's sprite atlas on Windows, through `Window::insert_image`, `Window::update_image` and `PlatformAtlas::shared_texture_adapter`, with a completion that runs once the GPU has read the texture. Add `RenderImage::blank` for the image a copied texture is drawn as.
 - gpui: Add `MissingGlyph::for_text_indices`, which turns the text indices of glyphs that exhausted font fallback into one report per grapheme cluster, for platform text systems that implement `set_missing_glyph_sink`. ([#385](https://github.com/zed-industries/gpui/pull/385))
 - gpui_platform_macos, gpui_platform_windows: `App::on_missing_glyphs` reports graphemes no font covers, as it already did on Linux and the web. Core Text counts glyphs drawn from its LastResort placeholder font as missing. ([#385](https://github.com/zed-industries/gpui/pull/385))
 - gpui: Add `StatefulInteractiveElement::aria_disabled` to mark elements disabled in the accessibility tree. ([#321](https://github.com/zed-industries/gpui/pull/321))
@@ -59,6 +61,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui: A cached view keeps its cache when an ancestor view renders again, instead of rendering again with it.
 - gpui: Fail to load images that would decode to more than 512 MiB, or to more than 128 MiB per animation frame, instead of allocating memory for them. ([#291](https://github.com/zed-industries/gpui/pull/291))
 - gpui_platform_apple: Debug builds that compile `test-support` no longer turn off `framebufferOnly` on window layers, so they present windows the same way release builds do. `Window::render_to_image` renders offscreen and never needed it. ([#354](https://github.com/zed-industries/gpui/pull/354))
 - gpui: No longer depends on `regex`. SVG text picks an emoji font using `icu_properties`, already a dependency through `url`, which also recognizes the emoji added in Unicode 17.

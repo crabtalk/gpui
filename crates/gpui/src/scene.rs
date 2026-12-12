@@ -343,6 +343,43 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+        self.replay_translated(range, prev_scene, Point::default());
+    }
+
+    /// Whether every operation in `range` can be replayed somewhere else by
+    /// [`Self::replay_translated`].
+    pub(crate) fn can_translate(&self, range: Range<usize>) -> bool {
+        self.paint_operations[range]
+            .iter()
+            .all(|operation| match operation {
+                PaintOperation::Primitive(primitive) => match primitive {
+                    Primitive::Quad(_)
+                    | Primitive::Underline(_)
+                    | Primitive::PolychromeSprite(_) => true,
+                    Primitive::MonochromeSprite(sprite) => {
+                        sprite.transformation == TransformationMatrix::unit()
+                            && self.animations.get(sprite.animation.0 as usize).is_none()
+                    }
+                    Primitive::SubpixelSprite(sprite) => {
+                        sprite.transformation == TransformationMatrix::unit()
+                    }
+                    Primitive::Shadow(_)
+                    | Primitive::Path(_)
+                    | Primitive::Surface(_)
+                    | Primitive::NativeView(_) => false,
+                },
+                PaintOperation::StartLayer(_) | PaintOperation::EndLayer => true,
+            })
+    }
+
+    /// Replays `range` of `prev_scene` moved by `offset`. A nonzero `offset`
+    /// requires [`Self::can_translate`] of the range.
+    pub(crate) fn replay_translated(
+        &mut self,
+        range: Range<usize>,
+        prev_scene: &Scene,
+        offset: Point<ScaledPixels>,
+    ) {
         #[cfg(any(test, feature = "test-support"))]
         {
             let start = prev_scene
@@ -352,13 +389,26 @@ impl Scene {
                 .quad_sources
                 .partition_point(|(index, _)| *index < range.end);
             let scene_start = self.len();
-            self.quad_sources.extend(
-                prev_scene.quad_sources[start..end]
-                    .iter()
-                    .map(|&(index, quad)| (scene_start + index - range.start, quad)),
-            );
+            self.quad_sources
+                .extend(
+                    prev_scene.quad_sources[start..end]
+                        .iter()
+                        .map(|&(index, mut quad)| {
+                            quad.bounds.origin += offset;
+                            quad.content_mask.bounds.origin += offset;
+                            (scene_start + index - range.start, quad)
+                        }),
+                );
         }
+        let moved;
         let mut operations = &prev_scene.paint_operations[range];
+        if offset != Point::default() {
+            moved = operations
+                .iter()
+                .map(|operation| operation.translated(offset))
+                .collect::<Vec<_>>();
+            operations = &moved;
+        }
         self.paint_operations.reserve(operations.len());
         while let [operation, rest @ ..] = operations {
             match operation {
@@ -628,6 +678,24 @@ pub(crate) enum PaintOperation {
     EndLayer,
 }
 
+impl PaintOperation {
+    fn translated(&self, offset: Point<ScaledPixels>) -> Self {
+        match self {
+            Self::Primitive(primitive) => {
+                let mut primitive = primitive.clone();
+                primitive.translate(offset);
+                Self::Primitive(primitive)
+            }
+            Self::StartLayer(Some(layer)) => Self::StartLayer(Some(LayerBounds {
+                bounds: Bounds::new(layer.bounds.origin + offset, layer.bounds.size),
+                ..layer.clone()
+            })),
+            Self::StartLayer(None) => Self::StartLayer(None),
+            Self::EndLayer => Self::EndLayer,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct LayerBounds {
     bounds: Bounds<ScaledPixels>,
@@ -651,6 +719,22 @@ pub enum Primitive {
 
 #[expect(missing_docs)]
 impl Primitive {
+    /// Moves a primitive [`Scene::can_translate`] accepts by `offset`.
+    fn translate(&mut self, offset: Point<ScaledPixels>) {
+        let (bounds, content_mask) = match self {
+            Self::Quad(quad) => (&mut quad.bounds, &mut quad.content_mask),
+            Self::Underline(underline) => (&mut underline.bounds, &mut underline.content_mask),
+            Self::MonochromeSprite(sprite) => (&mut sprite.bounds, &mut sprite.content_mask),
+            Self::SubpixelSprite(sprite) => (&mut sprite.bounds, &mut sprite.content_mask),
+            Self::PolychromeSprite(sprite) => (&mut sprite.bounds, &mut sprite.content_mask),
+            Self::Shadow(_) | Self::Path(_) | Self::Surface(_) | Self::NativeView(_) => {
+                unreachable!("only primitives a scene can translate are moved")
+            }
+        };
+        bounds.origin += offset;
+        content_mask.bounds.origin += offset;
+    }
+
     pub(crate) fn kind(&self) -> PrimitiveKind {
         match self {
             Primitive::Shadow(_) => PrimitiveKind::Shadow,
