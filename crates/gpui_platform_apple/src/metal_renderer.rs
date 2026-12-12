@@ -499,7 +499,7 @@ impl MetalRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
-        self.draw_orders(scene, 0..DrawOrder::MAX);
+        self.draw_own(scene, 0..DrawOrder::MAX, true);
     }
 
     /// A layer for drawing part of a scene with [`Self::draw_into`], set up as
@@ -519,12 +519,19 @@ impl MetalRenderer {
     /// Draws the primitives of `scene` at `orders` into `layer`, over a
     /// transparent clear, and presents it.
     pub fn draw_into(&mut self, scene: &Scene, layer: &CAMetalLayer, orders: Range<DrawOrder>) {
-        self.present(scene, layer, orders, false);
+        self.present(scene, layer, orders, false, false);
     }
 
     /// Draws the primitives of `scene` at `orders` into this renderer's layer,
-    /// and presents it.
+    /// as the first layer of a composited frame, and presents it. Glass that
+    /// stands in for a material isn't drawn.
     pub fn draw_orders(&mut self, scene: &Scene, orders: Range<DrawOrder>) {
+        self.draw_own(scene, orders, false);
+    }
+
+    /// Draws into this renderer's layer, with or without the glass that stands
+    /// in for materials.
+    fn draw_own(&mut self, scene: &Scene, orders: Range<DrawOrder>, stand_ins: bool) {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
@@ -548,7 +555,7 @@ impl MetalRenderer {
             layer.setFramebufferOnly(false);
         }
         let opaque = self.opaque;
-        self.present(scene, &layer, orders, opaque);
+        self.present(scene, &layer, orders, opaque, stand_ins);
     }
 
     fn present(
@@ -557,6 +564,7 @@ impl MetalRenderer {
         layer: &CAMetalLayer,
         orders: Range<DrawOrder>,
         opaque: bool,
+        stand_ins: bool,
     ) {
         let Some(drawable) = layer.nextDrawable() else {
             log::error!(
@@ -572,14 +580,20 @@ impl MetalRenderer {
             (texture.width() as i32).into(),
             (texture.height() as i32).into(),
         );
-        let command_buffer =
-            match self.render_frame(scene, &drawable.texture(), viewport_size, orders, opaque) {
-                Ok(command_buffer) => command_buffer,
-                Err(error) => {
-                    log::error!("failed to render: {error:#}");
-                    return;
-                }
-            };
+        let command_buffer = match self.render_frame(
+            scene,
+            &drawable.texture(),
+            viewport_size,
+            orders,
+            opaque,
+            stand_ins,
+        ) {
+            Ok(command_buffer) => command_buffer,
+            Err(error) => {
+                log::error!("failed to render: {error:#}");
+                return;
+            }
+        };
 
         if self.presents_with_transaction {
             command_buffer.commit();
@@ -598,6 +612,7 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         orders: Range<DrawOrder>,
         opaque: bool,
+        stand_ins: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         let mut writer = InstanceBufferWriter::new(
             &self.device,
@@ -624,6 +639,7 @@ impl MetalRenderer {
             viewport_size,
             orders,
             opaque,
+            stand_ins,
             &mut surface_textures,
         )?;
 
@@ -685,7 +701,7 @@ impl MetalRenderer {
         // Taking a drawable would cost the window one of its few drawables,
         // so render into a texture we own.
         let opaque = self.opaque;
-        self.render_offscreen(scene, viewport_size, 0..DrawOrder::MAX, opaque)
+        self.render_offscreen(scene, viewport_size, 0..DrawOrder::MAX, opaque, true)
     }
 
     /// Renders a scene to an image without requiring a window or CAMetalLayer.
@@ -705,7 +721,7 @@ impl MetalRenderer {
         // Headless callers do not have a Cocoa event-loop pool to release
         // autoreleased command buffers and render-pass descriptors.
         objc2::rc::autoreleasepool(|_| {
-            self.render_offscreen(scene, size, 0..DrawOrder::MAX, self.opaque)
+            self.render_offscreen(scene, size, 0..DrawOrder::MAX, self.opaque, true)
         })
     }
 
@@ -718,7 +734,7 @@ impl MetalRenderer {
         size: Size<DevicePixels>,
         orders: Range<DrawOrder>,
     ) -> Result<RgbaImage> {
-        objc2::rc::autoreleasepool(|_| self.render_offscreen(scene, size, orders, false))
+        objc2::rc::autoreleasepool(|_| self.render_offscreen(scene, size, orders, false, false))
     }
 
     /// Renders a scene into a new offscreen texture of `size` and reads it
@@ -730,6 +746,7 @@ impl MetalRenderer {
         size: Size<DevicePixels>,
         orders: Range<DrawOrder>,
         opaque: bool,
+        stand_ins: bool,
     ) -> Result<RgbaImage> {
         if size.width.0 <= 0 || size.height.0 <= 0 {
             anyhow::bail!("Invalid size for render_offscreen: {:?}", size);
@@ -756,7 +773,8 @@ impl MetalRenderer {
             .newTextureWithDescriptor(&texture_descriptor)
             .context("allocating offscreen render target")?;
 
-        let command_buffer = self.render_frame(scene, &target_texture, size, orders, opaque)?;
+        let command_buffer =
+            self.render_frame(scene, &target_texture, size, orders, opaque, stand_ins)?;
 
         // Managed textures require an explicit blit synchronize before the CPU
         // can read back the rendered data. Without this, get_bytes returns
@@ -818,8 +836,14 @@ impl MetalRenderer {
                 .clone()
                 .context("retrieving headless render target")?;
 
-            let command_buffer =
-                self.render_frame(scene, &target_texture, size, 0..DrawOrder::MAX, self.opaque)?;
+            let command_buffer = self.render_frame(
+                scene,
+                &target_texture,
+                size,
+                0..DrawOrder::MAX,
+                self.opaque,
+                true,
+            )?;
 
             // Commit without waiting, mirroring presentation to a real window where
             // the CPU doesn't block on the GPU.
@@ -836,6 +860,7 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         orders: Range<DrawOrder>,
         opaque: bool,
+        stand_ins: bool,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         let command_queue = self.command_queue.clone();
@@ -843,10 +868,11 @@ impl MetalRenderer {
             .commandBuffer()
             .context("creating command buffer")?;
         let alpha = if opaque { 1. } else { 0. };
+        let draws = |blur: &BackdropBlur| stand_ins || !blur.stands_in.as_bool();
         let has_blurs = scene
             .backdrop_blurs
             .iter()
-            .any(|blur| orders.contains(&blur.order));
+            .any(|blur| orders.contains(&blur.order) && draws(blur));
         let quads = scene
             .quads
             .partition_point(|quad| quad.order < orders.start)
@@ -959,7 +985,7 @@ impl MetalRenderer {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
                 PrimitiveBatch::BackdropBlurs(range) => {
-                    for index in range {
+                    for index in range.filter(|&index| draws(&scene.backdrop_blurs[index])) {
                         command_encoder.endEncoding();
                         let (blurred, sharp) = self.blur_backdrop(
                             &scene.backdrop_blurs[index],
@@ -2328,6 +2354,7 @@ mod tests {
                 &target_texture,
                 size(DevicePixels(16), DevicePixels(16)),
                 0..DrawOrder::MAX,
+                true,
                 true,
             )
             .unwrap();

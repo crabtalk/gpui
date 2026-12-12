@@ -80,7 +80,7 @@ mod example {
             let state = MaterialState::default();
             let child = &mut self.child;
             if window
-                .paint_native_material(&id, &state, self.style, bounds, |window| {
+                .paint_native_material(&id, &state, self.style, bounds, None, |window| {
                     child.paint(window, cx)
                 })
                 .is_err()

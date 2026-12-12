@@ -180,12 +180,26 @@ mod window {
     struct Glass {
         renders: Rc<Cell<usize>>,
         painted: Rc<Cell<Option<bool>>>,
+        stand_in: bool,
     }
 
     impl Render for Glass {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             self.renders.set(self.renders.get() + 1);
             let painted = self.painted.clone();
+            let glass = self.stand_in.then_some(gpui::GlassEffect {
+                blur_radius: px(10.),
+                lens: px(0.),
+                reach: px(0.),
+                magnify: 0.,
+                dispersion: 0.,
+                gain: 1.,
+                saturation: 1.,
+                tint: gpui::transparent_black(),
+                edge: 0.,
+                edge_width: px(0.),
+                edge_aa: px(1.),
+            });
             canvas(
                 |_, _, _| {},
                 move |bounds, _, window, _| {
@@ -196,6 +210,7 @@ mod window {
                             corner_radius: px(8.),
                         },
                         bounds,
+                        glass,
                         |window| window.paint_quad(gpui::fill(bounds, gpui::red())),
                     );
                     painted.set(Some(result.is_ok()));
@@ -219,6 +234,7 @@ mod window {
 
     fn open(
         materials: bool,
+        stand_in: bool,
         cx: &mut TestAppContext,
     ) -> (
         Entity<Host>,
@@ -230,7 +246,13 @@ mod window {
         let painted = Rc::new(Cell::new(None));
         let window = cx.add_window({
             let (renders, painted) = (renders.clone(), painted.clone());
-            move |_, cx| Host(cx.new(|_| Glass { renders, painted }))
+            move |_, cx| {
+                Host(cx.new(|_| Glass {
+                    renders,
+                    painted,
+                    stand_in,
+                }))
+            }
         });
         let host = window.root(cx).unwrap();
         let mut visual = VisualTestContext::from_window(window.into(), cx);
@@ -245,7 +267,7 @@ mod window {
 
     #[gpui::test]
     fn a_material_in_a_cached_view_survives_the_cache_being_replayed(cx: &mut TestAppContext) {
-        let (host, renders, painted, mut cx) = open(true, cx);
+        let (host, renders, painted, mut cx) = open(true, false, cx);
         assert_eq!(painted.get(), Some(true));
         let before = renders.get();
         host.update(&mut cx, |_, cx| cx.notify());
@@ -260,8 +282,21 @@ mod window {
 
     #[gpui::test]
     fn a_window_without_materials_refuses_to_paint_one(cx: &mut TestAppContext) {
-        let (_, _, painted, mut cx) = open(false, cx);
+        let (_, _, painted, mut cx) = open(false, false, cx);
         assert_eq!(painted.get(), Some(false));
         cx.update(|window, _| assert!(window.native_materials().is_empty()));
+    }
+
+    #[gpui::test]
+    fn glass_given_with_a_material_stands_in_between_its_start_and_end(cx: &mut TestAppContext) {
+        let (_, _, _, mut cx) = open(true, true, cx);
+        cx.update(|window, _| {
+            let material = &window.native_materials()[0];
+            let [blur] = window.backdrop_blurs() else {
+                panic!("expected one stand-in");
+            };
+            assert!(blur.stands_in.as_bool());
+            assert!(material.order < blur.order && blur.order < material.end_order);
+        });
     }
 }

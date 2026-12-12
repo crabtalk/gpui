@@ -226,6 +226,8 @@ fn glass_blurs_what_is_beneath_it_and_not_what_is_painted_after() -> Result<()> 
         edge_width: 0f32.into(),
         edge_aa: 1f32.into(),
         opacity: 1.,
+        stands_in: false.into(),
+        pad: 0,
     });
     scene.insert_primitive(solid_quad(rect(60., 60., 10., 10.), gpui::red()));
     scene.finish();

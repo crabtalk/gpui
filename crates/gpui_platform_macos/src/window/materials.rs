@@ -385,7 +385,10 @@ impl Materials {
             "the window's scale factor is invalid"
         );
         ensure!(
-            scene.backdrop_blurs.is_empty(),
+            scene
+                .backdrop_blurs
+                .iter()
+                .all(|blur| blur.stands_in.as_bool()),
             "a backdrop blur can't read the layers beneath a material"
         );
         scene.check_native_materials()?;

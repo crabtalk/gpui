@@ -41,6 +41,8 @@ fn blur(bounds: Bounds<ScaledPixels>) -> BackdropBlur {
         edge_width: ScaledPixels(0.),
         edge_aa: ScaledPixels(1.),
         opacity: 1.,
+        stands_in: false.into(),
+        pad: 0,
     }
 }
 

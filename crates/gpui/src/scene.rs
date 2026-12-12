@@ -1782,6 +1782,11 @@ pub struct BackdropBlur {
     /// The element tree's opacity here. The pass replaces its region rather
     /// than blending, so a fading glass mixes itself back toward the backdrop.
     pub opacity: f32,
+    /// Whether this glass stands in for the material it was painted with,
+    /// drawn only where a frame's materials aren't composited.
+    pub stands_in: PaddedBool32,
+    /// Aligns the struct to 8 bytes.
+    pub pad: u32,
 }
 
 /// Where a material starts or ends among a scene's primitives, painted by

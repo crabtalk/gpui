@@ -5749,11 +5749,21 @@ impl Window {
         glass: GlassEffect,
     ) {
         self.invalidator.debug_assert_paint();
+        let blur = self.backdrop_blur(bounds, corner_radii, glass, false);
+        self.next_frame.scene.insert_primitive(blur);
+    }
+
+    fn backdrop_blur(
+        &self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        glass: GlassEffect,
+        stands_in: bool,
+    ) -> BackdropBlur {
         let scale_factor = self.scale_factor();
         // A radius past half the box reads every fragment as outside it.
         let corner_radii = corner_radii.clamp_radii_for_quad_size(bounds.size);
-        let opacity = self.element_opacity();
-        self.next_frame.scene.insert_primitive(BackdropBlur {
+        BackdropBlur {
             order: 0,
             blur_radius: glass.blur_radius.scale(scale_factor),
             bounds: bounds.scale(scale_factor),
@@ -5769,13 +5779,17 @@ impl Window {
             edge: glass.edge,
             edge_width: glass.edge_width.scale(scale_factor),
             edge_aa: glass.edge_aa.scale(scale_factor),
-            opacity,
-        });
+            opacity: self.element_opacity(),
+            stands_in: stands_in.into(),
+            pad: 0,
+        }
     }
 
     /// Paints a platform material over `bounds`, and `paint`'s content inside
     /// it, above the material. Fails where the window doesn't host materials
-    /// ([`Self::native_surfaces`]).
+    /// ([`Self::native_surfaces`]). A frame whose materials the platform
+    /// refuses to composite draws `glass` in the material's place, where one
+    /// is given and the material isn't a group.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_native_material<R>(
@@ -5784,6 +5798,7 @@ impl Window {
         state: &crate::native_material::MaterialState,
         style: crate::native_material::MaterialStyle,
         bounds: Bounds<Pixels>,
+        glass: Option<GlassEffect>,
         paint: impl FnOnce(&mut Self) -> R,
     ) -> Result<R> {
         self.invalidator.debug_assert_paint();
@@ -5804,6 +5819,17 @@ impl Window {
                 end_order: 0,
                 parent: None,
             });
+        let corner_radius = match style {
+            crate::native_material::MaterialStyle::Popover { corner_radius }
+            | crate::native_material::MaterialStyle::Glass { corner_radius, .. } => {
+                Some(corner_radius)
+            }
+            crate::native_material::MaterialStyle::Group { .. } => None,
+        };
+        if let (Some(glass), Some(corner_radius)) = (glass, corner_radius) {
+            let blur = self.backdrop_blur(bounds, Corners::all(corner_radius), glass, true);
+            self.next_frame.scene.insert_primitive(blur);
+        }
         // The host applies the opacity to what is painted inside it.
         let opacity = std::mem::replace(&mut self.element_opacity, 1.);
         let result = paint(self);
