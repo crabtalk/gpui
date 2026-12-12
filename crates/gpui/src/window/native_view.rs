@@ -81,6 +81,7 @@ pub(crate) struct NativeViewState {
     window: AnyWindowHandle,
     focus_handle: FocusHandle,
     background: Cell<Hsla>,
+    accepts_mouse: Cell<bool>,
     /// The hitbox of the occurrence that shows the view, which is the one
     /// painted first in a frame that paints the view more than once.
     shown_hitbox: Cell<Option<HitboxId>>,
@@ -108,6 +109,26 @@ impl NativeView {
     /// views, so the caller must leave those alone and must not move the view to
     /// another superview.
     pub unsafe fn new(view: NonNull<c_void>, window: &mut Window, cx: &mut App) -> Result<Self> {
+        let focus_handle = cx.focus_handle();
+        // SAFETY: The caller upholds `new`'s requirements.
+        unsafe { Self::with_focus(view, focus_handle, window) }
+    }
+
+    /// [`Self::new`], with the view taking keyboard input while `focus_handle`
+    /// is focused, for a view the app already focuses by a handle of its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::new`].
+    pub unsafe fn with_focus(
+        view: NonNull<c_void>,
+        focus_handle: FocusHandle,
+        window: &mut Window,
+    ) -> Result<Self> {
         let id = NativeViewId(window.next_native_view_id);
         // SAFETY: The caller upholds the platform's requirements for `view`.
         let attachment = unsafe { window.platform_window.attach_native_view(id, view) }
@@ -116,8 +137,9 @@ impl NativeView {
         let state = Rc::new(NativeViewState {
             id,
             window: window.handle,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             background: Cell::new(Hsla::transparent_black()),
+            accepts_mouse: Cell::new(true),
             shown_hitbox: Cell::new(None),
             reserved_actions: RefCell::default(),
             _attachment: attachment,
@@ -145,6 +167,13 @@ impl NativeView {
         cx.defer(move |cx| {
             window.update(cx, |_, window, _| window.refresh()).ok();
         });
+    }
+
+    /// Sets whether mouse input over the view goes to the view. While it
+    /// doesn't, the view is shown as before, and the mouse reaches what is
+    /// behind it as though the view were not there.
+    pub fn set_accepts_mouse(&self, accepts_mouse: bool) {
+        self.0.accepts_mouse.set(accepts_mouse);
     }
 
     /// Makes key bindings for `A` apply before the view sees the key.
@@ -233,7 +262,7 @@ impl Element for NativeViewElement {
                 .any(|hitbox| hitbox.id == shown)
         });
         let shows_view = is_visible && !is_shown_elsewhere;
-        let behavior = if shows_view {
+        let behavior = if shows_view && state.accepts_mouse.get() {
             HitboxBehavior::BlockMouse
         } else {
             HitboxBehavior::Normal
@@ -317,16 +346,23 @@ impl Window {
     }
 
     /// The native view that a mouse event at this position reaches, which is
-    /// the one whose hitbox is hovered there, as [`Hitbox::is_hovered`] has it.
+    /// the one whose hitbox is hovered there, as [`Hitbox::is_hovered`] has it,
+    /// unless it doesn't accept the mouse.
     pub(super) fn hit_test_native_view(&self, position: Point<Pixels>) -> Option<NativeViewId> {
         let hit_test = self.rendered_frame.hit_test(position);
         let hovered = hit_test.ids.get(..hit_test.hover_hitbox_count)?;
-        self.rendered_frame
+        let id = self
+            .rendered_frame
             .scene
             .native_views
             .iter()
             .find(|native_view| hovered.contains(&native_view.hitbox_id))
-            .map(|native_view| native_view.id)
+            .map(|native_view| native_view.id)?;
+        self.native_views
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|view| view.id == id && view.accepts_mouse.get())
+            .then_some(id)
     }
 
     /// Dispatches a key press that the focused native view has not seen yet, if
@@ -437,6 +473,27 @@ mod tests {
             })
             .unwrap();
         assert_eq!(platform_window.focused_native_view(), None);
+    }
+
+    #[gpui::test]
+    fn a_view_given_a_focus_handle_takes_keys_while_it_is_focused(cx: &mut TestAppContext) {
+        let window = open_window(cx);
+        let platform_window = cx.test_window(window.into());
+        let id = window
+            .update(cx, |view, window, cx| {
+                let handle = view.other_focus.clone();
+                // SAFETY: The test platform never reads the view it is given.
+                let adopted =
+                    unsafe { NativeView::with_focus(NonNull::dangling(), handle.clone(), window) }
+                        .expect("the test platform attaches native views");
+                window.focus(&handle, cx);
+                assert!(adopted.focus_handle(cx).is_focused(window));
+                let id = adopted.0.id;
+                view.native_view = adopted;
+                id
+            })
+            .unwrap();
+        assert_eq!(platform_window.focused_native_view(), Some(id));
     }
 
     #[gpui::test]
@@ -565,6 +622,26 @@ mod tests {
             platform_window.hit_test_native_view(blocked_except_scroll),
             None
         );
+    }
+
+    #[gpui::test]
+    fn mouse_passes_a_native_view_that_does_not_accept_it(cx: &mut TestAppContext) {
+        let window = open_window(cx);
+        let platform_window = cx.test_window(window.into());
+        window
+            .update(cx, |view, _, _| view.native_view.set_accepts_mouse(false))
+            .unwrap();
+        cx.run_until_parked();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.refresh().unwrap();
+
+        let uncovered = point(px(75.), px(75.));
+        assert_eq!(platform_window.hit_test_native_view(uncovered), None);
+        cx.simulate_mouse_down(uncovered, MouseButton::Left, Modifiers::default());
+        let presses = window
+            .update(&mut cx, |view, _, _| std::mem::take(&mut view.presses))
+            .unwrap();
+        assert!(presses.contains(&"behind view"), "{presses:?}");
     }
 
     #[gpui::test]

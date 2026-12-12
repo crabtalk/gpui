@@ -25,6 +25,10 @@ use std::{
 };
 use wasm_bindgen::prelude::*;
 
+/// The family `.SystemUIFont` resolves to unless
+/// [`WebPlatform::with_system_font`] names another.
+const DEFAULT_SYSTEM_FONT: &str = "IBM Plex Sans";
+
 /// Provides the GPUI platform implementation for web browsers.
 ///
 /// The platform starts with an empty font database. Applications must add fonts
@@ -35,6 +39,7 @@ pub struct WebPlatform {
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
+    canvas_font_fallback: CanvasFontFallback,
     active_window: Rc<RefCell<Option<AnyWindowHandle>>>,
     active_display: Rc<dyn PlatformDisplay>,
     callbacks: RefCell<WebPlatformCallbacks>,
@@ -177,7 +182,10 @@ impl WebPlatform {
         ));
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
-        let text_system = Arc::new(WebTextSystem::new("IBM Plex Sans", canvas_font_fallback));
+        let text_system = Arc::new(WebTextSystem::new(
+            DEFAULT_SYSTEM_FONT,
+            canvas_font_fallback,
+        ));
         let text_system: Arc<dyn PlatformTextSystem> = text_system;
         let active_display: Rc<dyn PlatformDisplay> =
             Rc::new(WebDisplay::new(browser_window.clone()));
@@ -199,6 +207,7 @@ impl WebPlatform {
             background_executor,
             foreground_executor,
             text_system,
+            canvas_font_fallback,
             active_window: Rc::new(RefCell::new(None)),
             active_display,
             callbacks: RefCell::new(WebPlatformCallbacks::default()),
@@ -214,6 +223,17 @@ impl WebPlatform {
     }
 
     /// Returns an HTTP client that runs browser Fetch operations on this platform's main thread.
+    /// Names the family that `.SystemUIFont`, GPUI's default font, resolves
+    /// to. The browser offers no system fonts, so it should be one the
+    /// application adds; text in a family that resolves to nothing panics.
+    ///
+    /// Call before the platform is handed to an application: it replaces the
+    /// text system, and anything already added to the old one is gone.
+    pub fn with_system_font(mut self, family: &str) -> Self {
+        self.text_system = Arc::new(WebTextSystem::new(family, self.canvas_font_fallback));
+        self
+    }
+
     pub fn fetch_http_client(&self) -> FetchHttpClient {
         FetchHttpClient::new(self.foreground_executor.to_send())
     }
