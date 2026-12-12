@@ -1579,6 +1579,9 @@ pub struct Window {
     /// The atlas the window's sprites are drawn from. Replaced when the
     /// window's GPU device is.
     pub sprite_atlas: Arc<dyn PlatformAtlas>,
+    /// What the window's platform hosts among its GPUI drawing. Read when
+    /// the window opens.
+    pub native_surfaces: crate::native_material::NativeSurfaces,
     image_atlas_cache: WindowImageAtlasCache,
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
@@ -2084,6 +2087,7 @@ impl Window {
 
         let display_id = platform_window.display().map(|display| display.id());
         let sprite_atlas = platform_window.sprite_atlas();
+        let native_surfaces = platform_window.native_surfaces();
         let mouse_position = platform_window.mouse_position();
         let modifiers = platform_window.modifiers();
         let capslock = platform_window.capslock();
@@ -2805,6 +2809,7 @@ impl Window {
             is_resizable,
             is_minimizable,
             sprite_atlas,
+            native_surfaces,
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
             last_atlas_scale_factor: scale_factor,
             text_system,
@@ -5766,6 +5771,51 @@ impl Window {
             edge_aa: glass.edge_aa.scale(scale_factor),
             opacity,
         });
+    }
+
+    /// Paints a platform material over `bounds`, and `paint`'s content inside
+    /// it, above the material. Fails where the window doesn't host materials
+    /// ([`Self::native_surfaces`]).
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_native_material<R>(
+        &mut self,
+        id: &GlobalElementId,
+        state: &crate::native_material::MaterialState,
+        style: crate::native_material::MaterialStyle,
+        bounds: Bounds<Pixels>,
+        paint: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R> {
+        self.invalidator.debug_assert_paint();
+        anyhow::ensure!(
+            self.native_surfaces.materials,
+            "this window doesn't host native materials"
+        );
+        self.next_frame
+            .scene
+            .begin_native_material(crate::native_material::NativeMaterial {
+                id: id.clone(),
+                state: state.clone(),
+                style,
+                bounds: self.snap_bounds(bounds),
+                content_mask: self.snapped_content_mask(),
+                opacity: self.element_opacity(),
+                order: 0,
+                end_order: 0,
+                parent: None,
+            });
+        // The host applies the opacity to what is painted inside it.
+        let opacity = std::mem::replace(&mut self.element_opacity, 1.);
+        let result = paint(self);
+        self.element_opacity = opacity;
+        self.next_frame.scene.end_native_material();
+        Ok(result)
+    }
+
+    /// The materials in the most recently rendered frame, cached views'
+    /// replayed paint included, in the order they were painted.
+    pub fn native_materials(&self) -> &[crate::native_material::NativeMaterial] {
+        &self.rendered_frame.scene.native_materials
     }
 
     /// The backdrop blurs in the most recently rendered frame, cached views'

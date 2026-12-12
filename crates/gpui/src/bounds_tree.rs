@@ -759,11 +759,30 @@ impl BoundsTree {
         kind: PrimitiveKind,
         max_shared_kind: PrimitiveKind,
     ) -> u32 {
+        self.insert_sharing(new_bounds, kind, Some(max_shared_kind))
+    }
+
+    /// Inserts bounds that share no ordering: theirs is one greater than the
+    /// maximum ordering of any existing bounds that intersect them.
+    pub fn insert_above(&mut self, new_bounds: Bounds<ScaledPixels>, kind: PrimitiveKind) -> u32 {
+        self.insert_sharing(new_bounds, kind, None)
+    }
+
+    fn insert_sharing(
+        &mut self,
+        new_bounds: Bounds<ScaledPixels>,
+        kind: PrimitiveKind,
+        max_shared_kind: Option<PrimitiveKind>,
+    ) -> u32 {
         let new_bounds = NodeBounds::from_bounds(&new_bounds);
         let max_intersecting = self.find_max_key(&new_bounds);
         let ordering = match &max_intersecting {
             None => 1,
-            Some((max_key, _)) if *max_key <= Key::new(max_key.ordering(), max_shared_kind) => {
+            Some((max_key, _))
+                if max_shared_kind.is_some_and(|max_shared_kind| {
+                    *max_key <= Key::new(max_key.ordering(), max_shared_kind)
+                }) =>
+            {
                 max_key.ordering()
             }
             Some((max_key, _)) => max_key.ordering() + 1,

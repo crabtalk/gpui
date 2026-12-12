@@ -8,6 +8,7 @@ use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
     NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
     bounds_tree::BoundsTree,
+    native_material::{Composition, CompositionNode, NativeMaterial},
 };
 use smallvec::SmallVec;
 use std::{
@@ -70,6 +71,10 @@ pub struct Scene {
     /// Regions the renderer snapshots and paints back through glass, in draw
     /// order. Only the Metal renderer draws them.
     pub backdrop_blurs: Vec<BackdropBlur>,
+    /// The materials painted, in the order they were begun.
+    pub native_materials: Vec<NativeMaterial>,
+    /// The materials begun and not yet ended, innermost last.
+    material_stack: Vec<usize>,
     animations: Vec<SpriteAnimation>,
     #[cfg(any(test, feature = "test-support"))]
     quad_sources: Vec<(usize, Quad)>,
@@ -94,6 +99,8 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.backdrop_blurs.clear();
+        self.native_materials.clear();
+        self.material_stack.clear();
         self.animations.clear();
         #[cfg(any(test, feature = "test-support"))]
         {
@@ -173,7 +180,7 @@ impl Scene {
             primitives: SmallVec::new(),
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
-            max_shared_kind: PrimitiveKind::BackdropBlur,
+            max_shared_kind: PrimitiveKind::MaterialBoundary,
             has_barrier: false,
         });
         self.paint_operations.push(PaintOperation::StartLayer(None));
@@ -251,7 +258,14 @@ impl Scene {
         };
         let mut bounds = first.clipped_bounds();
         let mut max_kind = PrimitiveKind::Shadow;
-        let mut max_shared_kind = PrimitiveKind::BackdropBlur;
+        if let [(index, primitive @ Primitive::MaterialBoundary(_))] = primitives {
+            let order = self
+                .primitive_bounds
+                .insert_above(primitive.clipped_bounds(), PrimitiveKind::MaterialBoundary);
+            self.push_primitive(primitive, order, *index);
+            return;
+        }
+        let mut max_shared_kind = PrimitiveKind::MaterialBoundary;
         for (_, primitive) in primitives {
             let kind = primitive.kind();
             bounds = bounds.join(&primitive.clipped_bounds());
@@ -290,9 +304,12 @@ impl Scene {
                 _ => layer.primitives.push(index..index + 1),
             }
         } else {
-            let order = self
-                .primitive_bounds
-                .insert(clipped_bounds, kind, kind.max_shared_kind());
+            let order = if kind == PrimitiveKind::MaterialBoundary {
+                self.primitive_bounds.insert_above(clipped_bounds, kind)
+            } else {
+                self.primitive_bounds
+                    .insert(clipped_bounds, kind, kind.max_shared_kind())
+            };
             self.push_primitive(&primitive, order, self.len());
         }
         self.paint_operations
@@ -344,7 +361,163 @@ impl Scene {
             Primitive::BackdropBlur(blur) => {
                 self.backdrop_blurs.push(BackdropBlur { order, ..*blur })
             }
+            Primitive::MaterialBoundary(boundary) => {
+                let material = &mut self.native_materials[boundary.material];
+                if boundary.end {
+                    material.end_order = order;
+                } else {
+                    material.order = order;
+                }
+            }
         }
+    }
+
+    /// Starts a material: what is painted until [`Self::end_native_material`]
+    /// is painted inside it. Its orders are assigned once its layers are
+    /// inserted.
+    pub fn begin_native_material(&mut self, mut material: NativeMaterial) {
+        material.parent = self.material_stack.last().copied();
+        let index = self.native_materials.len();
+        self.native_materials.push(material);
+        self.material_stack.push(index);
+        self.insert_primitive(MaterialBoundary {
+            material: index,
+            end: false,
+        });
+    }
+
+    /// Ends the material begun last.
+    pub fn end_native_material(&mut self) {
+        let index = self
+            .material_stack
+            .pop()
+            .expect("a material ended that wasn't begun");
+        self.insert_primitive(MaterialBoundary {
+            material: index,
+            end: true,
+        });
+    }
+
+    /// Why a platform can't composite this scene's materials: an id painted
+    /// twice, or a material left open.
+    pub fn check_native_materials(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.material_stack.is_empty(), "a material was left open");
+        for (index, material) in self.native_materials.iter().enumerate() {
+            anyhow::ensure!(
+                !self.native_materials[..index]
+                    .iter()
+                    .any(|other| other.id == material.id),
+                "a material id was painted twice in one scene"
+            );
+        }
+        Ok(())
+    }
+
+    /// How a platform stacks this frame. The first node is always the GPUI
+    /// drawing beneath every material, which the window draws into its own
+    /// layer; after it come the materials painted outside any other, each with
+    /// what is painted inside it, and the GPUI drawing between and after them.
+    /// A scene without materials is that first node alone, holding every order.
+    /// Call after [`Self::finish`].
+    pub fn composition(&self) -> Composition {
+        let mut composition = self.compose(None);
+        if !matches!(composition.nodes.first(), Some(CompositionNode::Gpu { .. })) {
+            composition.nodes.insert(
+                0,
+                CompositionNode::Gpu {
+                    orders: 0..0,
+                    bounds: Bounds::default(),
+                },
+            );
+        }
+        composition
+    }
+
+    fn compose(&self, scope: Option<usize>) -> Composition {
+        let (mut start, end) = match scope {
+            Some(index) => {
+                let material = &self.native_materials[index];
+                (material.order + 1, material.end_order)
+            }
+            None => (0, DrawOrder::MAX),
+        };
+        let mut children: Vec<usize> = (0..self.native_materials.len())
+            .filter(|&index| self.native_materials[index].parent == scope)
+            .collect();
+        children.sort_by_key(|&index| self.native_materials[index].order);
+        let mut nodes = Vec::new();
+        for index in children {
+            let material = &self.native_materials[index];
+            self.push_gpu(&mut nodes, start..material.order, scope.is_none());
+            nodes.push(CompositionNode::Material {
+                material: index,
+                children: self.compose(Some(index)),
+            });
+            start = material.end_order + 1;
+        }
+        self.push_gpu(&mut nodes, start..end, scope.is_none());
+        Composition { nodes }
+    }
+
+    /// Pushes the GPUI drawing of `orders`, if it draws anything or is the
+    /// root's first node.
+    fn push_gpu(&self, nodes: &mut Vec<CompositionNode>, orders: Range<DrawOrder>, root: bool) {
+        let bounds = self.bounds_in(orders.clone());
+        if bounds.is_some() || root && nodes.is_empty() {
+            nodes.push(CompositionNode::Gpu {
+                orders,
+                bounds: bounds.unwrap_or_default(),
+            });
+        }
+    }
+
+    /// Where the primitives drawn at `orders` draw, clipped, or `None` where
+    /// none does.
+    fn bounds_in(&self, orders: Range<DrawOrder>) -> Option<Bounds<ScaledPixels>> {
+        let mut bounds: Option<Bounds<ScaledPixels>> = None;
+        let mut add = |drawn: Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>| {
+            let clipped = drawn.intersect(&mask.bounds);
+            if !clipped.is_empty() {
+                bounds = Some(bounds.map_or(clipped, |bounds| bounds.join(&clipped)));
+            }
+        };
+        for item in within(&self.shadows, &orders, |item| item.order) {
+            add(item.bounds, &item.content_mask);
+        }
+        for item in within(&self.quads, &orders, |item| item.order) {
+            add(item.bounds, &item.content_mask);
+        }
+        for item in within(&self.paths, &orders, |item| item.order) {
+            add(item.bounds, &item.paint.content_mask);
+        }
+        for item in within(&self.underlines, &orders, |item| item.order) {
+            add(item.bounds, &item.content_mask);
+        }
+        for item in within(&self.monochrome_sprites, &orders, |item| item.order) {
+            add(
+                item.transformation.transform_bounds(item.bounds),
+                &item.content_mask,
+            );
+        }
+        for item in within(&self.subpixel_sprites, &orders, |item| item.order) {
+            add(
+                item.transformation.transform_bounds(item.bounds),
+                &item.content_mask,
+            );
+        }
+        for item in within(&self.polychrome_sprites, &orders, |item| item.order) {
+            add(item.bounds, &item.content_mask);
+        }
+        for item in within(&self.surfaces, &orders, |item| item.order) {
+            add(item.bounds, &item.content_mask);
+        }
+        for item in within(&self.native_views, &orders, |item| item.order) {
+            add(item.bounds, &item.content_mask);
+        }
+        for item in within(&self.backdrop_blurs, &orders, |item| item.order) {
+            add(item.bounds, &item.content_mask);
+        }
+        bounds
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
@@ -372,7 +545,8 @@ impl Scene {
                     | Primitive::Path(_)
                     | Primitive::Surface(_)
                     | Primitive::NativeView(_)
-                    | Primitive::BackdropBlur(_) => false,
+                    | Primitive::BackdropBlur(_)
+                    | Primitive::MaterialBoundary(_) => false,
                 },
                 PaintOperation::StartLayer(_) | PaintOperation::EndLayer => true,
             })
@@ -425,6 +599,15 @@ impl Scene {
                             prev_scene.animations.get(sprite.animation.0 as usize)
                     {
                         self.insert_animated_sprite(*sprite, *animation);
+                    } else if let Primitive::MaterialBoundary(boundary) = primitive {
+                        // Material indices index the scene they were painted in.
+                        if boundary.end {
+                            self.end_native_material();
+                        } else {
+                            self.begin_native_material(
+                                prev_scene.native_materials[boundary.material].clone(),
+                            );
+                        }
                     } else {
                         self.insert_primitive(primitive.clone());
                     }
@@ -560,27 +743,63 @@ impl Scene {
         allow(dead_code)
     )]
     pub fn batches(&self) -> impl Iterator<Item = PrimitiveBatch> + '_ {
+        self.batches_in(0..DrawOrder::MAX)
+    }
+
+    /// The batches of the primitives drawn at `orders`. Their ranges index the
+    /// scene's primitives, as [`Self::batches`]' do.
+    pub fn batches_in(
+        &self,
+        orders: Range<DrawOrder>,
+    ) -> impl Iterator<Item = PrimitiveBatch> + '_ {
+        fn start<T>(
+            items: &[T],
+            orders: &Range<DrawOrder>,
+            order: impl Fn(&T) -> DrawOrder,
+        ) -> usize {
+            items.partition_point(|item| order(item) < orders.start)
+        }
         BatchIterator {
-            shadows_start: 0,
-            shadows_iter: self.shadows.iter().peekable(),
-            quads_start: 0,
-            quads_iter: self.quads.iter().peekable(),
-            paths_start: 0,
-            paths_iter: self.paths.iter().peekable(),
-            underlines_start: 0,
-            underlines_iter: self.underlines.iter().peekable(),
-            monochrome_sprites_start: 0,
-            monochrome_sprites_iter: self.monochrome_sprites.iter().peekable(),
-            subpixel_sprites_start: 0,
-            subpixel_sprites_iter: self.subpixel_sprites.iter().peekable(),
-            polychrome_sprites_start: 0,
-            polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
-            surfaces_start: 0,
-            surfaces_iter: self.surfaces.iter().peekable(),
-            native_views_start: 0,
-            native_views_iter: self.native_views.iter().peekable(),
-            backdrop_blurs_start: 0,
-            backdrop_blurs_iter: self.backdrop_blurs.iter().peekable(),
+            shadows_start: start(&self.shadows, &orders, |item| item.order),
+            shadows_iter: within(&self.shadows, &orders, |item| item.order)
+                .iter()
+                .peekable(),
+            quads_start: start(&self.quads, &orders, |item| item.order),
+            quads_iter: within(&self.quads, &orders, |item| item.order)
+                .iter()
+                .peekable(),
+            paths_start: start(&self.paths, &orders, |item| item.order),
+            paths_iter: within(&self.paths, &orders, |item| item.order)
+                .iter()
+                .peekable(),
+            underlines_start: start(&self.underlines, &orders, |item| item.order),
+            underlines_iter: within(&self.underlines, &orders, |item| item.order)
+                .iter()
+                .peekable(),
+            monochrome_sprites_start: start(&self.monochrome_sprites, &orders, |item| item.order),
+            monochrome_sprites_iter: within(&self.monochrome_sprites, &orders, |item| item.order)
+                .iter()
+                .peekable(),
+            subpixel_sprites_start: start(&self.subpixel_sprites, &orders, |item| item.order),
+            subpixel_sprites_iter: within(&self.subpixel_sprites, &orders, |item| item.order)
+                .iter()
+                .peekable(),
+            polychrome_sprites_start: start(&self.polychrome_sprites, &orders, |item| item.order),
+            polychrome_sprites_iter: within(&self.polychrome_sprites, &orders, |item| item.order)
+                .iter()
+                .peekable(),
+            surfaces_start: start(&self.surfaces, &orders, |item| item.order),
+            surfaces_iter: within(&self.surfaces, &orders, |item| item.order)
+                .iter()
+                .peekable(),
+            native_views_start: start(&self.native_views, &orders, |item| item.order),
+            native_views_iter: within(&self.native_views, &orders, |item| item.order)
+                .iter()
+                .peekable(),
+            backdrop_blurs_start: start(&self.backdrop_blurs, &orders, |item| item.order),
+            backdrop_blurs_iter: within(&self.backdrop_blurs, &orders, |item| item.order)
+                .iter()
+                .peekable(),
         }
     }
 }
@@ -656,13 +875,18 @@ pub(crate) enum PrimitiveKind {
     Surface,
     NativeView,
     BackdropBlur,
+    /// Where a material starts or ends. Drawn by no renderer.
+    MaterialBoundary,
 }
 
 impl PrimitiveKind {
     /// Whether what was painted before a primitive of this kind must be drawn
     /// before it, and what was painted after drawn after it.
     fn is_barrier(self) -> bool {
-        matches!(self, Self::NativeView | Self::BackdropBlur)
+        matches!(
+            self,
+            Self::NativeView | Self::BackdropBlur | Self::MaterialBoundary
+        )
     }
 
     /// We guarantee that overlapping primitives are drawn in paint order.
@@ -682,7 +906,8 @@ impl PrimitiveKind {
             | Self::Underline
             | Self::Surface
             | Self::NativeView
-            | Self::BackdropBlur) => kind,
+            | Self::BackdropBlur
+            | Self::MaterialBoundary) => kind,
         }
     }
 }
@@ -733,6 +958,7 @@ pub enum Primitive {
     Surface(PaintSurface),
     NativeView(PaintNativeView),
     BackdropBlur(BackdropBlur),
+    MaterialBoundary(MaterialBoundary),
 }
 
 #[expect(missing_docs)]
@@ -749,7 +975,8 @@ impl Primitive {
             | Self::Path(_)
             | Self::Surface(_)
             | Self::NativeView(_)
-            | Self::BackdropBlur(_) => {
+            | Self::BackdropBlur(_)
+            | Self::MaterialBoundary(_) => {
                 unreachable!("only primitives a scene can translate are moved")
             }
         };
@@ -769,6 +996,7 @@ impl Primitive {
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
             Primitive::BackdropBlur(_) => PrimitiveKind::BackdropBlur,
+            Primitive::MaterialBoundary(_) => PrimitiveKind::MaterialBoundary,
         }
     }
 
@@ -784,6 +1012,7 @@ impl Primitive {
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
             Primitive::BackdropBlur(blur) => &blur.bounds,
+            Primitive::MaterialBoundary(_) => &MaterialBoundary::BOUNDS,
         }
     }
 
@@ -798,7 +1027,8 @@ impl Primitive {
             | Primitive::PolychromeSprite(_)
             | Primitive::Surface(_)
             | Primitive::NativeView(_)
-            | Primitive::BackdropBlur(_) => TransformationMatrix::unit(),
+            | Primitive::BackdropBlur(_)
+            | Primitive::MaterialBoundary(_) => TransformationMatrix::unit(),
         }
     }
 
@@ -807,6 +1037,9 @@ impl Primitive {
             // A blur reads the backdrop around its bounds too, and what is
             // painted later there has to be drawn after it.
             Primitive::BackdropBlur(blur) => blur.bounds.dilate(blur.blur_radius * 3. + blur.reach),
+            // Everything painted before a material draws beneath it, and
+            // everything after above it, wherever it is.
+            Primitive::MaterialBoundary(_) => return MaterialBoundary::BOUNDS,
             _ => self.transformation().transform_bounds(*self.bounds()),
         };
         bounds.intersect(&self.content_mask().bounds)
@@ -824,6 +1057,7 @@ impl Primitive {
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
             Primitive::BackdropBlur(blur) => &blur.content_mask,
+            Primitive::MaterialBoundary(_) => &MaterialBoundary::MASK,
         }
     }
 }
@@ -914,6 +1148,9 @@ impl<'a> Iterator for BatchIterator<'a> {
         };
 
         match batch_kind {
+            PrimitiveKind::MaterialBoundary => {
+                unreachable!("material boundaries are kept by their materials, not drawn")
+            }
             PrimitiveKind::Shadow => {
                 let shadows_start = self.shadows_start;
                 let mut shadows_end = shadows_start + 1;
@@ -1547,6 +1784,44 @@ pub struct BackdropBlur {
     pub opacity: f32,
 }
 
+/// Where a material starts or ends among a scene's primitives, painted by
+/// [`Scene::begin_native_material`] and [`Scene::end_native_material`].
+#[derive(Debug, Copy, Clone)]
+pub struct MaterialBoundary {
+    /// The material, as an index into the scene's.
+    pub material: usize,
+    /// Whether this is where it ends.
+    pub end: bool,
+}
+
+impl MaterialBoundary {
+    const BOUNDS: Bounds<ScaledPixels> = Bounds {
+        origin: Point {
+            x: ScaledPixels(-1e9),
+            y: ScaledPixels(-1e9),
+        },
+        size: Size {
+            width: ScaledPixels(2e9),
+            height: ScaledPixels(2e9),
+        },
+    };
+    const MASK: ContentMask<ScaledPixels> = ContentMask {
+        bounds: Self::BOUNDS,
+        corner_radii: Corners {
+            top_left: ScaledPixels(0.),
+            top_right: ScaledPixels(0.),
+            bottom_right: ScaledPixels(0.),
+            bottom_left: ScaledPixels(0.),
+        },
+    };
+}
+
+impl From<MaterialBoundary> for Primitive {
+    fn from(boundary: MaterialBoundary) -> Self {
+        Primitive::MaterialBoundary(boundary)
+    }
+}
+
 impl From<BackdropBlur> for Primitive {
     fn from(blur: BackdropBlur) -> Self {
         Primitive::BackdropBlur(blur)
@@ -1906,4 +2181,15 @@ mod tests {
         assert_eq!(nested.underlines.len(), first.underlines.len());
         assert_eq!(nested.native_views.len(), first.native_views.len());
     }
+}
+
+/// The items of `items`, sorted by `order`, whose order is in `orders`.
+fn within<'a, T>(
+    items: &'a [T],
+    orders: &Range<DrawOrder>,
+    order: impl Fn(&T) -> DrawOrder,
+) -> &'a [T] {
+    let start = items.partition_point(|item| order(item) < orders.start);
+    let end = items.partition_point(|item| order(item) < orders.end);
+    &items[start..end.max(start)]
 }

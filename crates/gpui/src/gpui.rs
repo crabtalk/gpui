@@ -23,6 +23,7 @@ extern crate self as gpui;
 pub mod colors;
 #[cfg(target_os = "windows")]
 pub mod external_image;
+pub mod native_material;
 pub mod prelude;
 pub mod profiler;
 

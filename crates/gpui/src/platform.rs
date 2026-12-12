@@ -1399,6 +1399,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn schedule_frame(&self) {}
     /// Whether the window shows itself only once a frame has been drawn to
     /// it, which GPUI then draws as soon as the window opens.
+    /// What the window can host among its GPUI drawing.
+    fn native_surfaces(&self) -> crate::native_material::NativeSurfaces {
+        crate::native_material::NativeSurfaces::default()
+    }
     fn awaits_first_frame(&self) -> bool {
         false
     }
