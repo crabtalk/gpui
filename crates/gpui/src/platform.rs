@@ -1538,6 +1538,17 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn render_to_image(&self, _scene: &Scene) -> Result<RgbaImage> {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
+
+    /// Renders `scene` with this window's renderer into an image of `size`,
+    /// apart from the window's own drawable.
+    #[cfg(feature = "headless-renderer")]
+    fn render_scene_to_image(
+        &self,
+        _scene: &Scene,
+        _size: Size<DevicePixels>,
+    ) -> Result<RgbaImage> {
+        anyhow::bail!("rendering a view to an image is unavailable on this platform")
+    }
 }
 
 /// A renderer for headless windows that can produce real rendered output.

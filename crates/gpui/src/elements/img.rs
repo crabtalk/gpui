@@ -544,7 +544,7 @@ impl ImageSource {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        match self {
+        let data = match self {
             ImageSource::Resource(resource) => {
                 if let Some(cache) = cache {
                     cache.load(resource, window, cx)
@@ -555,7 +555,16 @@ impl ImageSource {
             ImageSource::Custom(loading_fn) => loading_fn(window, cx),
             ImageSource::Render(data) => Some(Ok(data.to_owned())),
             ImageSource::Image(data) => window.use_asset::<AssetLogger<ImageDecoder>>(data, cx),
+        };
+        #[cfg(feature = "headless-renderer")]
+        if let Some(capture) = &mut window.capture {
+            match &data {
+                None => capture.pending = true,
+                Some(Err(error)) => capture.error = Some(error.to_string()),
+                Some(Ok(_)) => {}
+            }
         }
+        data
     }
 
     pub(crate) fn get_data(

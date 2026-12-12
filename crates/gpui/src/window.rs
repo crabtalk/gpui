@@ -1626,7 +1626,10 @@ pub struct Window {
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
     capslock: Capslock,
-    scale_factor: f32,
+    pub(crate) scale_factor: f32,
+    /// Set while `App::render_view_to_image` draws a frame.
+    #[cfg(feature = "headless-renderer")]
+    pub(crate) capture: Option<crate::offscreen::Capture>,
     pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
@@ -2806,6 +2809,8 @@ impl Window {
             can_use_subpixel_rendering,
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
+            #[cfg(feature = "headless-renderer")]
+            capture: None,
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
             root: None,

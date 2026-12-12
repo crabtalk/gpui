@@ -45,6 +45,8 @@ mod inspector;
 mod interactive;
 mod key_dispatch;
 mod keymap;
+#[cfg(feature = "headless-renderer")]
+mod offscreen;
 mod path_builder;
 mod path_winding;
 mod platform;
