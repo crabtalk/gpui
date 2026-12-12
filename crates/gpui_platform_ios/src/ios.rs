@@ -3,6 +3,7 @@
 mod application;
 mod display;
 mod events;
+mod materials;
 mod platform;
 mod text_input;
 mod window;

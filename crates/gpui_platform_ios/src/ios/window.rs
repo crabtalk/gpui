@@ -299,6 +299,10 @@ pub(crate) struct IosWindowState {
     /// Current modifiers
     modifiers: Cell<Modifiers>,
     renderer: Mutex<MetalRenderer>,
+    /// The views a frame's materials are composited in, once one has had any.
+    materials: RefCell<Option<super::materials::Materials>>,
+    /// Why the last frame's materials weren't composited.
+    composition_error: RefCell<Option<String>>,
 }
 
 impl IosWindow {
@@ -459,6 +463,8 @@ impl IosWindow {
             mouse_position: Cell::new(Point::default()),
             modifiers: Cell::new(Modifiers::default()),
             renderer: Mutex::new(renderer),
+            materials: RefCell::new(None),
+            composition_error: RefCell::new(None),
         };
 
         Ok(Self {
@@ -646,6 +652,34 @@ impl IosWindowState {
             }
             TouchPhase::Started => {}
         }
+    }
+
+    /// Asks for a forced frame, once for any number of calls before it runs.
+    fn frame_requester(this: &Rc<Self>) -> Rc<dyn Fn()> {
+        let state = Rc::downgrade(this);
+        let executor = this
+            .platform
+            .upgrade()
+            .map(|platform| platform.foreground_executor.clone());
+        let pending = Rc::new(Cell::new(false));
+        Rc::new(move || {
+            let Some(executor) = &executor else {
+                return;
+            };
+            if pending.replace(true) {
+                return;
+            }
+            let (state, pending) = (state.clone(), pending.clone());
+            executor
+                .spawn(async move {
+                    pending.set(false);
+                    if let Some(state) = state.upgrade() {
+                        state.force_next_frame.set(true);
+                        state.request_frame();
+                    }
+                })
+                .detach();
+        })
     }
 
     pub(super) fn request_frame(&self) {
@@ -1023,7 +1057,48 @@ impl PlatformWindow for IosWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.renderer.lock().draw(scene);
+        let mut renderer = self.renderer.lock();
+        let mut materials = self.materials.borrow_mut();
+        if scene.native_materials.is_empty() {
+            if let Some(materials) = materials.as_mut() {
+                materials.clear();
+            }
+            self.composition_error.replace(None);
+            renderer.draw(scene);
+            return;
+        }
+        if materials.is_none()
+            && let Some(mtm) = MainThreadMarker::new()
+        {
+            *materials = Some(super::materials::Materials::new(
+                &self.view,
+                IosWindowState::frame_requester(&self.state),
+                mtm,
+            ));
+        }
+        let Some(composition) = materials.as_mut() else {
+            renderer.draw(scene);
+            return;
+        };
+        match composition.draw(&self.view, &mut renderer, scene, self.scale_factor.get()) {
+            Ok(()) => {
+                self.composition_error.replace(None);
+            }
+            Err(error) => {
+                log::error!("refused to composite materials: {error:#}");
+                composition.clear();
+                self.composition_error.replace(Some(format!("{error:#}")));
+                renderer.draw(scene);
+            }
+        }
+    }
+
+    fn native_surfaces(&self) -> gpui::native_material::NativeSurfaces {
+        gpui::native_material::NativeSurfaces { materials: true }
+    }
+
+    fn composition_error(&self) -> Option<String> {
+        self.composition_error.borrow().clone()
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

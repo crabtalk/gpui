@@ -48,7 +48,7 @@ pub struct IosPlatform(Rc<IosPlatformState>);
 pub(crate) struct IosPlatformState {
     pub(super) application: IosApplicationState,
     background_executor: BackgroundExecutor,
-    foreground_executor: ForegroundExecutor,
+    pub(super) foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     thermal_observer: RefCell<Option<ProcessInfoObserver>>,
     power_mode_observer: RefCell<Option<ProcessInfoObserver>>,
