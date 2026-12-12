@@ -36,7 +36,18 @@ use parking_lot::Mutex;
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
-use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
+use std::{
+    cell::Cell,
+    mem,
+    mem::MaybeUninit,
+    ops::Range,
+    ptr, slice,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 #[cfg(not(feature = "runtime_shaders"))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
@@ -119,6 +130,10 @@ impl InstanceBufferPool {
 
 pub struct MetalRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
+    /// Nanoseconds the GPU has spent on this renderer's frames, summed over
+    /// every one that has completed. Written from command buffers' completion
+    /// handlers, which Metal runs on a thread of its own.
+    gpu_time: Arc<AtomicU64>,
     layer: Option<Retained<CAMetalLayer>>,
     is_apple_gpu: bool,
     is_unified_memory: bool,
@@ -403,6 +418,7 @@ impl MetalRenderer {
             depth_test_state,
             depth_texture: None,
             instance_buffer_pool,
+            gpu_time: Arc::default(),
             sprite_atlas,
             core_video_texture_cache,
             #[cfg(any(test, feature = "headless-renderer"))]
@@ -538,14 +554,20 @@ impl MetalRenderer {
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let atlas_frame = self.sprite_atlas.begin_frame();
         let frame_resources = Cell::new(Some((writer.finish(), surface_textures, atlas_frame)));
+        let gpu_time = self.gpu_time.clone();
         let block = RcBlock::new(
-            move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            move |command_buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 if let Some((instance_buffer, _surface_textures, atlas_frame)) =
                     frame_resources.take()
                 {
                     drop(atlas_frame);
                     instance_buffer_pool.lock().release(instance_buffer);
                 }
+                // Seconds, both read as 0 on a command buffer the GPU never ran.
+                // SAFETY: Metal passes the command buffer that completed, live for the call.
+                let command_buffer = unsafe { command_buffer.as_ref() };
+                let elapsed = command_buffer.GPUEndTime() - command_buffer.GPUStartTime();
+                gpu_time.fetch_add((elapsed.max(0.) * 1e9) as u64, Ordering::Relaxed);
             },
         );
         // SAFETY: Metal copies the live block and invokes it once after this frame completes.
@@ -555,6 +577,16 @@ impl MetalRenderer {
         }
 
         Ok(command_buffer)
+    }
+
+    /// How long the GPU has spent on this renderer's frames, a counter to take
+    /// differences of. A frame is counted once the GPU completes it, after
+    /// `draw` returns. `None` until one has.
+    pub fn gpu_time(&self) -> Option<Duration> {
+        match self.gpu_time.load(Ordering::Relaxed) {
+            0 => None,
+            nanos => Some(Duration::from_nanos(nanos)),
+        }
     }
 
     /// Renders the scene to a texture and returns the pixel data as an RGBA image.

@@ -2339,6 +2339,10 @@ impl PlatformWindow for MacWindow {
         }))
     }
 
+    fn gpu_time(&self) -> Option<std::time::Duration> {
+        self.0.lock().renderer.gpu_time()
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.0.lock().renderer.sprite_atlas().clone()
     }
@@ -4010,6 +4014,7 @@ extern "C" fn do_command_by_selector(this: &AnyObject, _: Sel, _: Sel) {
             keystroke,
             is_held: false,
             prefer_character_input: false,
+            layout: None,
         }));
         state.as_ref().lock().do_command_handled = Some(!handled.propagate);
     }

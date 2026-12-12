@@ -1475,6 +1475,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_client_inset(&self, _inset: Pixels) {}
     fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
+    /// How long the GPU has spent on this window's frames since it opened.
+    /// `None` where the renderer cannot measure it.
+    fn gpu_time(&self) -> Option<Duration> {
+        None
+    }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 

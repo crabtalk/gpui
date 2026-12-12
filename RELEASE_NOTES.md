@@ -39,6 +39,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Breaking changes
 
+- gpui: `KeyDownEvent` and `KeyUpEvent` have a `layout` field. Code that builds them sets `layout: None`.
 - gpui_platform: Rename the platform backend and renderer crates: `gpui_macos`, `gpui_windows`, `gpui_linux`, `gpui_ios`, `gpui_web` and `gpui_apple` are now `gpui_platform_macos`, `gpui_platform_windows`, `gpui_platform_linux`, `gpui_platform_ios`, `gpui_platform_web` and `gpui_platform_apple`; `gpui_wgpu` and `gpui_d3d11` are now `gpui_renderer_wgpu` and `gpui_renderer_d3d11`; and `scheduler` is now `gpui_scheduler`. Update dependencies and `use` paths that name these crates directly. ([#284](https://github.com/zed-industries/gpui/pull/284))
 - gpui: Update the re-exported `accesskit` crate from 0.24 to 0.25. Applications that build `accesskit` values directly should follow the [accesskit 0.25 changelog](https://github.com/AccessKit/accesskit/blob/main/common/CHANGELOG.md); `accesskit::Tree` is now a deprecated alias for `accesskit::TreeInfo`. ([#336](https://github.com/zed-industries/gpui/pull/336))
 - gpui: `#[gpui::test]` and `#[gpui::property_test]` install `env_logger` before running the test, unless the process already has a logger, so a failing test's output includes what it logged. `RUST_LOG` sets the filter; without it only errors are logged. A test body that installs its own logger with a call that panics when one is already set, such as `env_logger::init()`, now panics: use `try_init()` or drop the call and set `RUST_LOG`. ([#340](https://github.com/zed-industries/gpui/pull/340))
@@ -52,6 +53,9 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_ios: Allow apps to pin window appearance. The status bar follows the window appearance by default.
 - gpui_platform_macos: Set the radius a `Blurred` window background blurs with, through `WindowOptions::window_background_blur` and `Window::set_background_blur`. `None` keeps the system material's radius.
 - gpui: Add `App::render_view_to_image` behind the `headless-renderer` feature, which renders a view into an image in a hidden window once its images have loaded, and `PlatformWindow::render_scene_to_image`, implemented on macOS.
+- gpui: Key events carry `layout`, a `KeyLayout` of what the pressed key gives with and without shift and whether shift was held, which macOS fills for text keys.
+- gpui: Add `InteractiveText::hoverable_tooltip`, a tooltip that stays open while the pointer moves into it.
+- gpui: Add `Window::gpu_time`, the GPU time a window's frames have taken, measured on macOS.
 - gpui: Add `Entity::cached_movable` and `AnyView::cached_movable`: a cached view clipped to its bounds that is replayed where it moves to, without rendering again, while it paints nothing that takes input or records a position.
 - gpui_renderer_d3d11: Copy shared D3D11 textures into a window's sprite atlas on Windows, through `Window::insert_image`, `Window::update_image` and `PlatformAtlas::shared_texture_adapter`, with a completion that runs once the GPU has read the texture. Add `RenderImage::blank` for the image a copied texture is drawn as.
 - gpui: Add `MissingGlyph::for_text_indices`, which turns the text indices of glyphs that exhausted font fallback into one report per grapheme cluster, for platform text systems that implement `set_missing_glyph_sink`. ([#385](https://github.com/zed-industries/gpui/pull/385))

@@ -6815,6 +6815,7 @@ impl Window {
                 keystroke: keystroke.clone(),
                 is_held: false,
                 prefer_character_input: false,
+                layout: None,
             }),
             cx,
         );
@@ -7736,6 +7737,7 @@ impl Window {
                 keystroke: replay.keystroke.clone(),
                 is_held: false,
                 prefer_character_input: true,
+                layout: None,
             };
 
             cx.propagate_event = true;
@@ -8231,6 +8233,15 @@ impl Window {
     /// Currently returns None on Mac and Windows.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.platform_window.gpu_specs()
+    }
+
+    /// How long the GPU has spent on this window's frames since it opened, a
+    /// counter to take differences of, like the CPU time `getrusage` reports.
+    /// It lags the frame being drawn, which the renderer submits rather than
+    /// waits on. `None` where the renderer cannot measure it, which is every
+    /// renderer but Metal.
+    pub fn gpu_time(&self) -> Option<Duration> {
+        self.platform_window.gpu_time()
     }
 
     /// Perform titlebar double-click action.
@@ -10853,6 +10864,7 @@ mod tests {
                     keystroke: Keystroke::parse("down").expect("valid keystroke"),
                     is_held: false,
                     prefer_character_input: false,
+                    layout: None,
                 }),
                 cx,
             );
@@ -11074,6 +11086,7 @@ mod tests {
                     keystroke: Keystroke::parse("down").expect("valid keystroke"),
                     is_held: false,
                     prefer_character_input: false,
+                    layout: None,
                 }),
                 cx,
             );
