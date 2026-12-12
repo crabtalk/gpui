@@ -1623,6 +1623,10 @@ pub struct Window {
     focus_lost_path: SmallVec<[FocusId; 8]>,
     default_prevented: bool,
     mouse_position: Point<Pixels>,
+    /// Set by `MouseExited` and cleared by the next event that carries a
+    /// pointer position. While set, `mouse_position` is the last position
+    /// inside the window and hits nothing.
+    mouse_exited: bool,
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
     capslock: Capslock,
@@ -2837,6 +2841,7 @@ impl Window {
             focus_lost_path: SmallVec::new(),
             default_prevented: true,
             mouse_position,
+            mouse_exited: false,
             mouse_hit_test: HitTest::default(),
             modifiers,
             capslock,
@@ -4481,7 +4486,7 @@ impl Window {
     }
 
     #[profiling::function]
-    fn present(&mut self) {
+    pub(crate) fn present(&mut self) {
         #[cfg(feature = "profiler")]
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
@@ -4619,7 +4624,7 @@ impl Window {
             tooltip_element = self.prepaint_tooltip(cx);
         }
 
-        self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = self.pointer_hit_test(&self.next_frame);
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -6089,9 +6094,14 @@ impl Window {
                 .size
                 .map(|value| ScaledPixels(value.0 as f32 / SMOOTH_SVG_SCALE_FACTOR)),
         };
+        // Rounded down, never up: the sprite's unit square maps onto the whole
+        // tile whatever the sprite's size, so a sprite rounded past
+        // `tile / SMOOTH_SVG_SCALE_FACTOR` samples past the tile's edge, where
+        // the tile packed next to it is. A one-texel sprite still paints: its
+        // one sample falls at texel 0.5.
         let final_bounds = svg_bounds
             .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
-            .map_size(|size| size.ceil());
+            .map_size(|size| ScaledPixels(size.0.floor().max(1.)));
 
         let sprite = MonochromeSprite {
             order: 0,
@@ -7012,6 +7022,24 @@ impl Window {
             PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => event,
         };
 
+        match &event {
+            PlatformInput::MouseExited(_) => self.mouse_exited = true,
+            PlatformInput::MouseMove(_)
+            | PlatformInput::MouseDown(_)
+            | PlatformInput::MouseUp(_)
+            | PlatformInput::MousePressure(_)
+            | PlatformInput::Scroll(_)
+            | PlatformInput::Pinch(_)
+            | PlatformInput::LongPress(_)
+            | PlatformInput::TouchDrag(_)
+            | PlatformInput::FileDrop(_) => self.mouse_exited = false,
+            PlatformInput::KeyDown(_)
+            | PlatformInput::KeyUp(_)
+            | PlatformInput::ModifiersChanged(_)
+            | PlatformInput::BackGesture(_)
+            | PlatformInput::Touch(_) => {}
+        }
+
         if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
@@ -7221,8 +7249,16 @@ impl Window {
         });
     }
 
+    fn pointer_hit_test(&self, frame: &Frame) -> HitTest {
+        if self.mouse_exited {
+            HitTest::default()
+        } else {
+            frame.hit_test(self.mouse_position)
+        }
+    }
+
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        self.mouse_hit_test = self.pointer_hit_test(&self.rendered_frame);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {

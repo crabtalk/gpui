@@ -39,6 +39,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Breaking changes
 
+- gpui: A scroll event only scrolls the axes an element sets to `Overflow::Scroll`, and is no longer remapped onto the other axis. `restrict_scroll_to_axis` is removed: its behavior, locking a pixel-based gesture to its dominant axis, applies everywhere.
 - gpui: `KeyDownEvent` and `KeyUpEvent` have a `layout` field. Code that builds them sets `layout: None`.
 - gpui_platform: Rename the platform backend and renderer crates: `gpui_macos`, `gpui_windows`, `gpui_linux`, `gpui_ios`, `gpui_web` and `gpui_apple` are now `gpui_platform_macos`, `gpui_platform_windows`, `gpui_platform_linux`, `gpui_platform_ios`, `gpui_platform_web` and `gpui_platform_apple`; `gpui_wgpu` and `gpui_d3d11` are now `gpui_renderer_wgpu` and `gpui_renderer_d3d11`; and `scheduler` is now `gpui_scheduler`. Update dependencies and `use` paths that name these crates directly. ([#284](https://github.com/zed-industries/gpui/pull/284))
 - gpui: Update the re-exported `accesskit` crate from 0.24 to 0.25. Applications that build `accesskit` values directly should follow the [accesskit 0.25 changelog](https://github.com/AccessKit/accesskit/blob/main/common/CHANGELOG.md); `accesskit::Tree` is now a deprecated alias for `accesskit::TreeInfo`. ([#336](https://github.com/zed-industries/gpui/pull/336))
@@ -79,6 +80,12 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui: An svg sprite no longer samples past its atlas tile into the one packed next to it.
+- gpui: Once the pointer leaves the window, the last position it had no longer hit-tests as hovered.
+- gpui: An image with an auto height keeps its proportions when a maximum width narrows it.
+- gpui_platform_macos: A window is ordered front once its first frame is drawn, so it never opens as a black rectangle.
+- gpui_platform_macos: Closing a window no longer raises `NSRangeException` after the touch bar observed it.
+- gpui_platform_macos: In native fullscreen, the titlebar overlay takes window drags again.
 - gpui: Route pinch gestures through scroll hit testing and accumulate trackpad motion before locking an axis.
 
 - gpui_platform_apple: Shape characters a font lacks with the fonts it lists as fallbacks on macOS and iOS when the app added those fonts with `add_fonts`. Core Text looked fallback families up only among installed fonts and used a system font instead. ([#380](https://github.com/zed-industries/gpui/pull/380))

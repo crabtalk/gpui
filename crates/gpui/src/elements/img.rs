@@ -1,9 +1,10 @@
 use crate::{
-    AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
-    Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId, InteractiveElement,
-    Interactivity, LayoutId, Length, MAX_DECODED_ANIMATION_FRAME_BYTES, MAX_DECODED_IMAGE_BYTES,
-    ObjectFit, Pixels, RenderImage, Resource, SharedString, SharedUri, StyleRefinement, Styled,
-    Task, Window, decode_gif_image, decode_static_image, decode_webp_image, px,
+    AnyElement, AnyImageCache, App, Asset, AssetLogger, AvailableSpace, Bounds, DefiniteLength,
+    Element, ElementId, Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId,
+    InteractiveElement, Interactivity, LayoutId, Length, MAX_DECODED_ANIMATION_FRAME_BYTES,
+    MAX_DECODED_IMAGE_BYTES, ObjectFit, Pixels, RenderImage, Resource, SharedString, SharedUri,
+    StyleRefinement, Styled, Task, Window, decode_gif_image, decode_static_image,
+    decode_webp_image, px, size,
 };
 use anyhow::{Result, anyhow};
 
@@ -315,6 +316,7 @@ impl Element for Img {
                 cx,
                 |mut style, window, cx| {
                     let mut replacement_id = None;
+                    let mut intrinsic_size = None;
 
                     match self.source.use_data(
                         self.image_cache
@@ -356,41 +358,7 @@ impl Element for Img {
                                 frame_index = state.frame_index;
                             }
 
-                            let image_size = data.render_size(frame_index);
-
-                            if style.aspect_ratio.is_none() {
-                                style.aspect_ratio = Some(image_size.width / image_size.height);
-                            }
-
-                            if let Length::Auto = style.size.width {
-                                style.size.width = match style.size.height {
-                                    Length::Definite(DefiniteLength::Absolute(abs_length)) => {
-                                        let height_px = abs_length.to_pixels(window.rem_size());
-                                        Length::Definite(
-                                            px(image_size.width.0 * height_px.0
-                                                / image_size.height.0)
-                                            .into(),
-                                        )
-                                    }
-                                    Length::Definite(DefiniteLength::Fraction(_))
-                                    | Length::Auto => Length::Definite(image_size.width.into()),
-                                };
-                            }
-
-                            if let Length::Auto = style.size.height {
-                                style.size.height = match style.size.width {
-                                    Length::Definite(DefiniteLength::Absolute(abs_length)) => {
-                                        let width_px = abs_length.to_pixels(window.rem_size());
-                                        Length::Definite(
-                                            px(image_size.height.0 * width_px.0
-                                                / image_size.width.0)
-                                            .into(),
-                                        )
-                                    }
-                                    Length::Definite(DefiniteLength::Fraction(_))
-                                    | Length::Auto => Length::Definite(image_size.height.into()),
-                                };
-                            }
+                            intrinsic_size = Some(data.render_size(frame_index));
 
                             if global_id.is_some()
                                 && data.frame_count() > 1
@@ -435,7 +403,42 @@ impl Element for Img {
                         }
                     }
 
-                    window.request_layout(style, replacement_id, cx)
+                    let Some(image_size) = intrinsic_size else {
+                        return window.request_layout(style, replacement_id, cx);
+                    };
+                    let aspect_ratio = style.aspect_ratio.take().unwrap_or_else(|| {
+                        if image_size.width > px(0.) && image_size.height > px(0.) {
+                            image_size.width / image_size.height
+                        } else {
+                            1.
+                        }
+                    });
+                    if let Length::Auto = style.size.width {
+                        let width = match style.size.height {
+                            Length::Definite(DefiniteLength::Absolute(height)) => {
+                                height.to_pixels(window.rem_size()) * aspect_ratio
+                            }
+                            Length::Definite(DefiniteLength::Fraction(_)) | Length::Auto => {
+                                image_size.width
+                            }
+                        };
+                        style.size.width = width.into();
+                    }
+                    if let Length::Auto = style.size.height {
+                        // Taffy applies `aspect_ratio` before `max_width`, so an auto
+                        // height is measured from the width the constraints leave.
+                        window.request_measured_layout(style, move |known, available, _, _| {
+                            let width = match available.width {
+                                AvailableSpace::Definite(width) => width.max(px(0.)),
+                                AvailableSpace::MinContent | AvailableSpace::MaxContent => {
+                                    known.width.unwrap_or(image_size.width)
+                                }
+                            };
+                            size(width, known.height.unwrap_or(width / aspect_ratio))
+                        })
+                    } else {
+                        window.request_layout(style, replacement_id, cx)
+                    }
                 },
             );
 

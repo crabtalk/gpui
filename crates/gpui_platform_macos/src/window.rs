@@ -675,6 +675,9 @@ struct MacWindowState {
     blurred_view: Option<*mut AnyObject>,
     background_appearance: WindowBackgroundAppearance,
     background_blur: Option<f64>,
+    /// Set from `WindowParams::show` and taken by the first `draw`, which
+    /// orders the window front; `Some(true)` also makes it key.
+    pending_show: Option<bool>,
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
@@ -1199,6 +1202,7 @@ impl MacWindow {
                     blurred_view: None,
                     background_appearance: WindowBackgroundAppearance::Opaque,
                     background_blur: None,
+                    pending_show: None,
                     cursor_style: CursorStyle::Arrow,
                     cursor_visible,
                     frame_source,
@@ -1393,11 +1397,10 @@ impl MacWindow {
                 }
             }
 
-            if focus && show {
-                let _: () =
-                    msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
-            } else if show {
-                let _: () = msg_send![native_window, orderFront: ptr::null_mut::<AnyObject>()];
+            // Ordered front by the first `draw`: a window shown before it has
+            // a frame opens as a black rectangle in AppKit's zoom animation.
+            if show {
+                window.0.lock().pending_show = Some(focus);
             }
 
             // Set the initial position of the window to the specified origin.
@@ -1481,10 +1484,10 @@ impl Drop for MacWindow {
         // hosts alive. Together with the `Rc<Mutex<MacWindowState>>` parked in
         // both views' `windowState` ivar, that forms
         // `MacWindowState -> adapter -> content view -> GPUIView -> MacWindowState`,
-        // a cycle the delegate/`frame_source` teardown below cannot break. Drop
-        // the adapter here so the native view, its `CAMetalLayer` and the
-        // renderer's command queue are actually released with the window.
-        drop(this.accesskit_adapter.take());
+        // a cycle the delegate/`frame_source` teardown below cannot break, so
+        // the adapter is dropped in the close task below, which releases the
+        // native view, its `CAMetalLayer` and the renderer's command queue.
+        let accesskit_adapter = this.accesskit_adapter.take();
         this.renderer.destroy();
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
@@ -1506,6 +1509,14 @@ impl Drop for MacWindow {
                         let _: () = msg_send![parent, endSheet: window];
                     }
                     let _: () = msg_send![window, close];
+                    // Dropping the adapter restores the content view's class from
+                    // before the adapter subclassed it, discarding the KVO
+                    // subclass AppKit's touch bar finder installs to observe
+                    // `nextResponder`. The finder removes that observation in a
+                    // display-cycle flush; removing it after the restore raises
+                    // `NSRangeException`.
+                    let _: () = msg_send![class!(CATransaction), flush];
+                    drop(accesskit_adapter);
                     let _: *mut AnyObject = msg_send![window, autorelease];
                 }
             })
@@ -2289,8 +2300,21 @@ impl PlatformWindow for MacWindow {
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
         this.renderer.draw(scene);
+        let pending_show = this
+            .pending_show
+            .take()
+            .map(|focus| (focus, this.native_window));
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
+        if let Some((focus, native_window)) = pending_show {
+            unsafe {
+                if focus {
+                    let _: () = msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+                } else {
+                    let _: () = msg_send![native_window, orderFront: ptr::null_mut::<AnyObject>()];
+                }
+            }
+        }
     }
 
     unsafe fn attach_native_view(
@@ -2328,6 +2352,10 @@ impl PlatformWindow for MacWindow {
         if let Some(view_link) = &self.2 {
             view_link.wake();
         }
+    }
+
+    fn awaits_first_frame(&self) -> bool {
+        self.0.lock().pending_show.is_some()
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
@@ -4059,7 +4087,12 @@ extern "C" fn accepts_first_mouse(this: &AnyObject, _: Sel, _: *mut AnyObject) -
 extern "C" fn opaque_rect_for_window_move_when_in_titlebar(this: &AnyObject, _: Sel) -> NSRect {
     let zero_rect = NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.));
     let window_state = unsafe { get_window_state(this) };
-    let app_owns_titlebar_drag = window_state.as_ref().lock().app_owns_titlebar_drag;
+    let app_owns_titlebar_drag = {
+        let state = window_state.as_ref().lock();
+        // Native fullscreen shows the titlebar in an overlay that slides down
+        // with the menu bar; the content view claims none of it there.
+        state.app_owns_titlebar_drag && !state.is_fullscreen()
+    };
     if app_owns_titlebar_drag {
         unsafe { msg_send![this, bounds] }
     } else {
