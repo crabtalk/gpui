@@ -38,7 +38,7 @@ fn gradient_midpoint(
         order: 0,
         border_style: BorderStyle::Solid,
         bounds,
-        content_mask: ContentMask { bounds },
+        content_mask: ContentMask::new(bounds),
         background: linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.))
             .color_space(color_space),
         border_color: from,
@@ -86,5 +86,53 @@ fn gradients_interpolate_in_their_color_space() -> Result<()> {
     assert_color(midpoint, [128, 128, 128, 255]);
     let midpoint = gradient_midpoint(renderer, dark, light, ColorSpace::Oklab)?;
     assert_color(midpoint, [125, 125, 125, 255]);
+    Ok(())
+}
+
+#[test]
+fn a_rounded_content_mask_clips_an_opaque_quad_to_its_corners() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let size_px = 40;
+    let bounds = Bounds {
+        origin: Point::default(),
+        size: Size {
+            width: (size_px as f32).into(),
+            height: (size_px as f32).into(),
+        },
+    };
+    let mut scene = Scene::default();
+    scene.insert_primitive(Quad {
+        order: 0,
+        border_style: BorderStyle::Solid,
+        bounds,
+        content_mask: ContentMask {
+            bounds,
+            corner_radii: Corners::all((size_px as f32 / 2.).into()),
+        },
+        background: gpui::red().into(),
+        border_color: gpui::red(),
+        corner_radii: Corners::default(),
+        border_widths: Edges::default(),
+    });
+    scene.finish();
+    let image = renderer.render_scene_to_image(
+        &scene,
+        Size {
+            width: DevicePixels(size_px),
+            height: DevicePixels(size_px),
+        },
+    )?;
+    assert_color(image.get_pixel(20, 20).0, [255, 0, 0, 255]);
+    // Outside the mask's corners only the cleared background shows.
+    assert_eq!(
+        image.get_pixel(1, 1).0[0],
+        0,
+        "the masked-off corner is drawn"
+    );
+    assert_eq!(
+        image.get_pixel(38, 38).0[0],
+        0,
+        "the masked-off corner is drawn"
+    );
     Ok(())
 }

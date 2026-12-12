@@ -659,9 +659,12 @@ fn prepaint_view(
                 let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                     let mut element = render(window, cx);
                     element.layout_as_root(Size::<AvailableSpace>::from(bounds.size), window, cx);
-                    window.with_content_mask(movable.then_some(ContentMask { bounds }), |window| {
-                        element.prepaint_at(bounds.origin, window, cx);
-                    });
+                    window.with_content_mask(
+                        movable.then_some(ContentMask::new(bounds)),
+                        |window| {
+                            element.prepaint_at(bounds.origin, window, cx);
+                        },
+                    );
                     element
                 });
 
@@ -721,9 +724,10 @@ fn paint_view(
                     // actually painted, and output replayed under a different opacity is
                     // redrawn on the next frame.
                     if let Some(element) = element {
-                        let mask = element_state.cache_key.movable.then_some(ContentMask {
-                            bounds: element_state.cache_key.bounds,
-                        });
+                        let mask = element_state
+                            .cache_key
+                            .movable
+                            .then_some(ContentMask::new(element_state.cache_key.bounds));
                         let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                             window.with_content_mask(mask, |window| element.paint(window, cx))
                         });

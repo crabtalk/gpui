@@ -39,6 +39,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Breaking changes
 
+- gpui: `ContentMask` has `corner_radii`, and an element with `overflow` hidden clips its children to its rounded shape, inset by its border. Build a rectangular mask with `ContentMask::new`. Every primitive's GPU layout carries the corners, so renderers outside this repository read four more words after each content mask.
 - gpui: A scroll event only scrolls the axes an element sets to `Overflow::Scroll`, and is no longer remapped onto the other axis. `restrict_scroll_to_axis` is removed: its behavior, locking a pixel-based gesture to its dominant axis, applies everywhere.
 - gpui: `KeyDownEvent` and `KeyUpEvent` have a `layout` field. Code that builds them sets `layout: None`.
 - gpui_platform: Rename the platform backend and renderer crates: `gpui_macos`, `gpui_windows`, `gpui_linux`, `gpui_ios`, `gpui_web` and `gpui_apple` are now `gpui_platform_macos`, `gpui_platform_windows`, `gpui_platform_linux`, `gpui_platform_ios`, `gpui_platform_web` and `gpui_platform_apple`; `gpui_wgpu` and `gpui_d3d11` are now `gpui_renderer_wgpu` and `gpui_renderer_d3d11`; and `scheduler` is now `gpui_scheduler`. Update dependencies and `use` paths that name these crates directly. ([#284](https://github.com/zed-industries/gpui/pull/284))

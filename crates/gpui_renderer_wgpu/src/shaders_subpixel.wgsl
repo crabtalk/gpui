@@ -22,6 +22,7 @@ fn fs_subpixel_sprite(input: MonoSpriteVarying) -> SubpixelSpriteFragmentOutput 
 
     var out = SubpixelSpriteFragmentOutput();
     out.foreground = vec4<f32>(input.color.rgb, 1.0);
-    out.alpha = vec4<f32>(input.color.a * alpha_corrected, 1.0);
+    let mask = mask_alpha(input.position.xy, load_mono_sprite(input.sprite_id).content_mask);
+    out.alpha = vec4<f32>(input.color.a * alpha_corrected * mask, 1.0);
     return out;
 }

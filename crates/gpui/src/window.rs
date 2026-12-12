@@ -2908,13 +2908,25 @@ pub struct DispatchEventResult {
 }
 
 /// Indicates which region of the window is visible. Content falling outside of this mask will not be
-/// rendered. Currently, only rectangular content masks are supported, but we give the mask its own type
-/// to leave room to support more complex shapes in the future.
+/// rendered. A mask is a rectangle with optional corner radii, so a child of a rounded box is clipped
+/// to its shape rather than to its bounding box.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct ContentMask<P: Clone + Debug + Default + PartialEq> {
     /// The bounds
     pub bounds: Bounds<P>,
+    /// The corners the mask is rounded at. All zero is a plain rectangle.
+    pub corner_radii: Corners<P>,
+}
+
+impl<P: Clone + Debug + Default + PartialEq> ContentMask<P> {
+    /// A plain rectangular mask.
+    pub fn new(bounds: Bounds<P>) -> Self {
+        Self {
+            bounds,
+            corner_radii: Corners::default(),
+        }
+    }
 }
 
 impl ContentMask<Pixels> {
@@ -2922,13 +2934,50 @@ impl ContentMask<Pixels> {
     pub fn scale(&self, factor: f32) -> ContentMask<ScaledPixels> {
         ContentMask {
             bounds: self.bounds.scale(factor),
+            corner_radii: self.corner_radii.scale(factor),
         }
     }
 
     /// Intersect the content mask with the given content mask.
+    ///
+    /// Two rounded rectangles don't intersect to a rounded rectangle, so only
+    /// the nested case, one mask wholly inside the other, keeps corners. The
+    /// inner mask supplies each corner, except where that corner sits on the
+    /// outer mask's own: there the larger radius of the two wins. A partial
+    /// overlap is the square intersection.
     pub fn intersect(&self, other: &Self) -> Self {
         let bounds = self.bounds.intersect(&other.bounds);
-        ContentMask { bounds }
+        let corner_radii = if bounds == other.bounds {
+            other.corners_nested_in(self)
+        } else if bounds == self.bounds {
+            self.corners_nested_in(other)
+        } else {
+            Corners::default()
+        };
+        ContentMask {
+            bounds,
+            corner_radii,
+        }
+    }
+
+    /// This mask's corners inside `outer`, each taking the larger radius where
+    /// it coincides with `outer`'s corner.
+    fn corners_nested_in(&self, outer: &Self) -> Corners<Pixels> {
+        let (inner_bounds, outer_bounds) = (&self.bounds, &outer.bounds);
+        let (inner, outer) = (&self.corner_radii, &outer.corner_radii);
+        let corner = |shared: bool, inner: Pixels, outer: Pixels| {
+            if shared { inner.max(outer) } else { inner }
+        };
+        let left = inner_bounds.left() == outer_bounds.left();
+        let right = inner_bounds.right() == outer_bounds.right();
+        let top = inner_bounds.top() == outer_bounds.top();
+        let bottom = inner_bounds.bottom() == outer_bounds.bottom();
+        Corners {
+            top_left: corner(top && left, inner.top_left, outer.top_left),
+            top_right: corner(top && right, inner.top_right, outer.top_right),
+            bottom_right: corner(bottom && right, inner.bottom_right, outer.bottom_right),
+            bottom_left: corner(bottom && left, inner.bottom_left, outer.bottom_left),
+        }
     }
 }
 
@@ -4077,12 +4126,10 @@ impl Window {
 
         let mut paint_span = |start, end| {
             self.next_frame.scene.insert_primitive(Underline {
-                content_mask: ContentMask {
-                    bounds: Bounds::from_corners(
-                        point(start, bounds.top()),
-                        point(end, bounds.bottom()),
-                    ),
-                },
+                content_mask: ContentMask::new(Bounds::from_corners(
+                    point(start, bounds.top()),
+                    point(end, bounds.bottom()),
+                )),
                 ..underline
             });
         };
@@ -4163,8 +4210,10 @@ impl Window {
 
     #[inline]
     fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
+        let mask = self.content_mask();
         ContentMask {
-            bounds: self.cover_bounds(self.content_mask().bounds),
+            bounds: self.cover_bounds(mask.bounds),
+            corner_radii: mask.corner_radii.scale(self.scale_factor()),
         }
     }
 
@@ -4923,7 +4972,7 @@ impl Window {
     }
 
     /// Whether a cached view's last drawing can be replayed at `next` rather
-    /// than drawn again: same size, unclipped at both places, moved
+    /// than drawn again: same size, whole and unclipped at both places, moved
     /// by whole device pixels, and with nothing in its ranges that records a
     /// position or reacts to input.
     pub(crate) fn can_move_cached_view(
@@ -4937,6 +4986,8 @@ impl Window {
     ) -> bool {
         let delta = (next_bounds.origin - previous_bounds.origin).scale(self.scale_factor());
         previous_bounds.size == next_bounds.size
+            && previous.corner_radii == Corners::default()
+            && next.corner_radii == Corners::default()
             && previous.bounds.intersect(&previous_bounds) == previous_bounds
             && next.bounds.intersect(&next_bounds) == next_bounds
             && delta.x.0.fract() == 0.
@@ -5301,15 +5352,12 @@ impl Window {
     /// Obtain the current content mask. This method should only be called during element drawing.
     pub fn content_mask(&self) -> ContentMask<Pixels> {
         self.invalidator.debug_assert_paint_or_prepaint();
-        self.content_mask_stack
-            .last()
-            .cloned()
-            .unwrap_or_else(|| ContentMask {
-                bounds: Bounds {
-                    origin: Point::default(),
-                    size: self.viewport_size,
-                },
+        self.content_mask_stack.last().cloned().unwrap_or_else(|| {
+            ContentMask::new(Bounds {
+                origin: Point::default(),
+                size: self.viewport_size,
             })
+        })
     }
 
     /// Provide elements in the called function with a new namespace in which their identifiers must be unique.
@@ -5743,9 +5791,7 @@ impl Window {
 
         if has_background {
             self.next_frame.scene.insert_primitive(Quad {
-                content_mask: ContentMask {
-                    bounds: quad.content_mask.bounds.intersect(&inner_bounds),
-                },
+                content_mask: ContentMask::new(quad.content_mask.bounds.intersect(&inner_bounds)),
                 border_widths: Edges::default(),
                 corner_radii: Corners::default(),
                 ..quad
@@ -5777,9 +5823,7 @@ impl Window {
 
         for strip in strips {
             self.next_frame.scene.insert_primitive(Quad {
-                content_mask: ContentMask {
-                    bounds: quad.content_mask.bounds.intersect(&strip),
-                },
+                content_mask: ContentMask::new(quad.content_mask.bounds.intersect(&strip)),
                 ..strip_quad
             });
         }
@@ -11574,9 +11618,10 @@ mod tests {
             let scale = window.scale_factor();
             let original_mask = window.content_mask();
             let original_opacity = window.element_opacity();
-            let mask = ContentMask {
-                bounds: Bounds::from_corners(point(px(4.), px(10.)), point(px(16.), px(12.))),
-            };
+            let mask = ContentMask::new(Bounds::from_corners(
+                point(px(4.), px(10.)),
+                point(px(16.), px(12.)),
+            ));
             let style = UnderlineStyle {
                 thickness: px(2.),
                 color: Some(hsla(0.25, 0.5, 0.75, 0.5)),
@@ -11675,9 +11720,10 @@ mod tests {
     #[gpui::test]
     fn test_empty_content_masks_remain_empty_when_snapped(cx: &mut TestAppContext) {
         test_paint_at_scales(cx, |window| {
-            let viewport = ContentMask {
-                bounds: Bounds::from_corners(point(px(20.), px(20.)), point(px(100.), px(100.))),
-            };
+            let viewport = ContentMask::new(Bounds::from_corners(
+                point(px(20.), px(20.)),
+                point(px(100.), px(100.)),
+            ));
             for fraction in [0., 0.25, 0.5, 0.75] {
                 for bounds in [
                     Bounds::new(point(px(30.), px(120. + fraction)), size(px(40.), px(20.))),
@@ -11696,7 +11742,7 @@ mod tests {
                     ),
                 ] {
                     window.with_content_mask(Some(viewport), |window| {
-                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
                             assert!(window.content_mask().bounds.is_empty());
                             assert!(
                                 window.snapped_content_mask().bounds.is_empty(),
@@ -11722,7 +11768,7 @@ mod tests {
     fn test_nonempty_content_masks_keep_covering_fractional_edges(cx: &mut TestAppContext) {
         test_paint_at_scales(cx, |window| {
             let bounds = Bounds::new(point(px(30.25), px(40.25)), size(px(0.125), px(0.125)));
-            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
                 let snapped = window.snapped_content_mask().bounds;
                 let scale = window.scale_factor();
                 assert_eq!(snapped, window.cover_bounds(bounds));
@@ -11812,12 +11858,12 @@ mod tests {
             canvas(
                 |_, _, _| {},
                 move |_, _, window, _| {
-                    window.content_mask_stack.push(ContentMask {
-                        bounds: Bounds::from_corners(
+                    window
+                        .content_mask_stack
+                        .push(ContentMask::new(Bounds::from_corners(
                             point(px(-1000.), px(-1000.)),
                             point(px(1000.), px(1000.)),
-                        ),
-                    });
+                        )));
                     paint(window);
                     window.content_mask_stack.pop();
                 },
