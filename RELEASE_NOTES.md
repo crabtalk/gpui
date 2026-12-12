@@ -50,6 +50,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Build, read, and act on the accessibility tree from inside the application without a connected screen reader.
 - gpui: Expose long-press callbacks on elements and the platform's horizontal size class on windows.
 - gpui_platform_ios: Allow apps to pin window appearance. The status bar follows the window appearance by default.
+- gpui_platform_macos: Set the radius a `Blurred` window background blurs with, through `WindowOptions::window_background_blur` and `Window::set_background_blur`. `None` keeps the system material's radius.
 - gpui: Add `Entity::cached_movable` and `AnyView::cached_movable`: a cached view clipped to its bounds that is replayed where it moves to, without rendering again, while it paints nothing that takes input or records a position.
 - gpui_renderer_d3d11: Copy shared D3D11 textures into a window's sprite atlas on Windows, through `Window::insert_image`, `Window::update_image` and `PlatformAtlas::shared_texture_adapter`, with a completion that runs once the GPU has read the texture. Add `RenderImage::blank` for the image a copied texture is drawn as.
 - gpui: Add `MissingGlyph::for_text_indices`, which turns the text indices of glyphs that exhausted font fallback into one report per grapheme cluster, for platform text systems that implement `set_missing_glyph_sink`. ([#385](https://github.com/zed-industries/gpui/pull/385))

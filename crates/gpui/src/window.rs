@@ -2008,6 +2008,7 @@ impl Window {
             is_minimizable,
             display_id,
             window_background,
+            window_background_blur,
             app_id,
             window_min_size,
             window_decorations,
@@ -2098,6 +2099,9 @@ impl Window {
 
         platform_window
             .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
+        if let Some(radius) = window_background_blur {
+            platform_window.set_background_blur(radius.max(0.));
+        }
         platform_window.set_background_appearance(window_background);
 
         let accessibility_force_disabled = cx.accessibility_force_disabled;
@@ -3835,6 +3839,13 @@ impl Window {
     pub fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         self.platform_window
             .set_background_appearance(background_appearance);
+    }
+
+    /// Sets the radius a `Blurred` background blurs with on macOS; see
+    /// [`WindowOptions::window_background_blur`]. Negative radii are taken as
+    /// zero.
+    pub fn set_background_blur(&self, radius: f64) {
+        self.platform_window.set_background_blur(radius.max(0.));
     }
 
     /// Mark the window as dirty at the platform level.

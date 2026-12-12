@@ -1322,6 +1322,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn background_appearance(&self) -> WindowBackgroundAppearance;
     fn set_title(&mut self, title: &str);
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
+    /// Sets the radius a `Blurred` background blurs with, in the platform's
+    /// filter pixels. Platforms without such a radius ignore it.
+    fn set_background_blur(&self, _radius: f64) {}
     fn minimize(&self);
     fn zoom(&self);
     fn toggle_fullscreen(&self);
@@ -2906,6 +2909,12 @@ pub struct WindowOptions {
     /// The appearance of the window background.
     pub window_background: WindowBackgroundAppearance,
 
+    /// The radius a `Blurred` background blurs with on macOS, in the
+    /// platform's filter pixels, not scaled by the display. `None` keeps the
+    /// system material's radius. Zero turns the blur off and keeps the
+    /// transparency.
+    pub window_background_blur: Option<f64>,
+
     /// Application identifier of the window. Can by used by desktop environments to group applications together.
     pub app_id: Option<String>,
 
@@ -3053,6 +3062,7 @@ impl Default for WindowOptions {
             is_minimizable: true,
             display_id: None,
             window_background: WindowBackgroundAppearance::default(),
+            window_background_blur: None,
             icon: None,
             app_id: None,
             window_min_size: None,

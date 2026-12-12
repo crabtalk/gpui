@@ -77,6 +77,9 @@ use std::{
 mod native_views;
 
 const WINDOW_STATE_IVAR: &CStr = c"windowState";
+/// The radius a `BlurredView` blurs with, or a negative value for the
+/// material's own.
+const BLUR_RADIUS_IVAR: &CStr = c"blurRadius";
 
 static RESTORES_WORKSPACE_AT_LAUNCH_DEFAULT: Once = Once::new();
 
@@ -278,6 +281,7 @@ unsafe fn build_classes() {
         };
         BLURRED_VIEW_CLASS = {
             let mut decl = ClassBuilder::new(c"BlurredView", class!(NSVisualEffectView)).unwrap();
+            decl.add_ivar::<f64>(BLUR_RADIUS_IVAR);
             decl.add_method(
                 sel!(initWithFrame:),
                 blurred_view_init_with_frame as extern "C" fn(_, Sel, NSRect) -> *mut AnyObject,
@@ -670,6 +674,7 @@ struct MacWindowState {
     native_view: NonNull<AnyObject>,
     blurred_view: Option<*mut AnyObject>,
     background_appearance: WindowBackgroundAppearance,
+    background_blur: Option<f64>,
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
@@ -1193,6 +1198,7 @@ impl MacWindow {
                     native_view: native_view_ptr,
                     blurred_view: None,
                     background_appearance: WindowBackgroundAppearance::Opaque,
+                    background_blur: None,
                     cursor_style: CursorStyle::Arrow,
                     cursor_visible,
                     frame_source,
@@ -1988,6 +1994,7 @@ impl PlatformWindow for MacWindow {
                 let frame: NSRect = msg_send![content_view, bounds];
                 let blur_view: *mut AnyObject = msg_send![BLURRED_VIEW_CLASS, alloc];
                 let blur_view: *mut AnyObject = msg_send![blur_view, initWithFrame: frame];
+                set_blur_radius(blur_view, this.background_blur);
                 let _: () = msg_send![blur_view, setAutoresizingMask: NSAutoresizingMaskOptions::ViewWidthSizable
                         | NSAutoresizingMaskOptions::ViewHeightSizable];
 
@@ -1998,6 +2005,22 @@ impl PlatformWindow for MacWindow {
                     relativeTo: ptr::null_mut::<AnyObject>()
                 ];
                 this.blurred_view = Some(msg_send![blur_view, autorelease]);
+            }
+        }
+    }
+
+    fn set_background_blur(&self, radius: f64) {
+        let mut this = self.0.as_ref().lock();
+        this.background_blur = Some(radius);
+        if let Some(blur_view) = this.blurred_view {
+            unsafe {
+                set_blur_radius(blur_view, Some(radius));
+                // `setNeedsDisplay:` doesn't bring an `NSVisualEffectView` back
+                // to `updateLayer`, so its filters are rewritten here.
+                let layer: *mut AnyObject = msg_send![blur_view, layer];
+                if !layer.is_null() {
+                    remove_layer_background(layer, Some(radius));
+                }
             }
         }
     }
@@ -4298,7 +4321,21 @@ extern "C" fn blurred_view_init_with_frame(
         // The default, but blurring what's behind the window is this view's whole purpose.
         let _: () = msg_send![view, setBlendingMode: NSVisualEffectBlendingMode::BehindWindow];
         let _: () = msg_send![view, setState: NSVisualEffectState::Active];
+        set_blur_radius(view, None);
         view
+    }
+}
+
+/// Stores the radius `view`, a `BlurredView`, blurs with; `None` for the
+/// material's own.
+unsafe fn set_blur_radius(view: *mut AnyObject, radius: Option<f64>) {
+    unsafe {
+        (*view)
+            .class()
+            .instance_variable(BLUR_RADIUS_IVAR)
+            .expect("BlurredView blur radius ivar")
+            .load_ptr::<f64>(&*view)
+            .write(radius.unwrap_or(-1.));
     }
 }
 
@@ -4307,12 +4344,19 @@ extern "C" fn blurred_view_update_layer(this: &AnyObject, _: Sel) {
         let _: () = msg_send![super(this, class!(NSVisualEffectView)), updateLayer];
         let layer: *mut AnyObject = msg_send![this, layer];
         if !layer.is_null() {
-            remove_layer_background(layer);
+            let radius = *this
+                .class()
+                .instance_variable(BLUR_RADIUS_IVAR)
+                .expect("BlurredView blur radius ivar")
+                .load::<f64>(this);
+            remove_layer_background(layer, (radius >= 0.).then_some(radius));
         }
     }
 }
 
-unsafe fn remove_layer_background(layer: *mut AnyObject) {
+/// Strips the tint and extra saturation from a blurred view's layers, and
+/// sets their blur to `blur_radius` where one is given.
+unsafe fn remove_layer_background(layer: *mut AnyObject, blur_radius: Option<f64>) {
     unsafe {
         let _: () = msg_send![layer, setBackgroundColor: None::<&CGColor>];
 
@@ -4321,6 +4365,43 @@ unsafe fn remove_layer_background(layer: *mut AnyObject) {
             // Remove the desktop tinting effect.
             let _: () = msg_send![layer, setHidden: Bool::YES];
             return;
+        }
+
+        let filters: *mut AnyObject = msg_send![layer, filters];
+        if let Some(blur_radius) = blur_radius
+            && !filters.is_null()
+        {
+            let blur_name: *mut AnyObject = ns_string("Blur");
+            let count: NSUInteger = msg_send![filters, count];
+            for i in 0..count {
+                let filter: *mut AnyObject = msg_send![filters, objectAtIndex: i];
+                let description: *mut AnyObject = msg_send![filter, description];
+                let hit: Bool = msg_send![description, containsString: blur_name];
+                if hit == Bool::NO {
+                    continue;
+                }
+                // A new filter in a new array: Core Animation doesn't render
+                // a committed layer again for a filter changed in place.
+                let blur: *mut AnyObject = msg_send![filter, copy];
+                let radius: *mut AnyObject =
+                    msg_send![class!(NSNumber), numberWithDouble: blur_radius];
+                let _: () = msg_send![blur, setValue: radius, forKey: ns_string("inputRadius")];
+                // Without edge normalization the blur samples nothing past the
+                // window's edge and darkens a band there as wide as the radius.
+                let core_image: Bool = msg_send![blur, isKindOfClass: class!(CIFilter)];
+                if core_image == Bool::NO {
+                    let yes: *mut AnyObject =
+                        msg_send![class!(NSNumber), numberWithBool: Bool::YES];
+                    let _: () =
+                        msg_send![blur, setValue: yes, forKey: ns_string("inputNormalizeEdges")];
+                }
+                let replaced: *mut AnyObject = msg_send![filters, mutableCopy];
+                let _: () = msg_send![replaced, replaceObjectAtIndex: i, withObject: blur];
+                let _: () = msg_send![layer, setFilters: replaced];
+                let _: () = msg_send![blur, release];
+                let _: () = msg_send![replaced, release];
+                break;
+            }
         }
 
         let filters: *mut AnyObject = msg_send![layer, filters];
@@ -4358,7 +4439,7 @@ unsafe fn remove_layer_background(layer: *mut AnyObject) {
             let count: NSUInteger = msg_send![sublayers, count];
             for i in 0..count {
                 let sublayer: *mut AnyObject = msg_send![sublayers, objectAtIndex: i];
-                remove_layer_background(sublayer);
+                remove_layer_background(sublayer, blur_radius);
             }
         }
     }
@@ -4485,6 +4566,33 @@ mod tests {
                     forKey: ns_string("NSScreenNumber")
                 ];
                 assert_eq!(display_id_for_screen(screen), Some(display_id));
+            }
+        });
+    }
+
+    #[test]
+    fn blur_radius_replaces_nested_blur_filters() {
+        autoreleasepool(|_| unsafe {
+            let root: Retained<AnyObject> = msg_send![class!(CALayer), layer];
+            let backdrop: Retained<AnyObject> = msg_send![class!(CALayer), layer];
+            let blur: *mut AnyObject =
+                msg_send![class!(CIFilter), filterWithName: ns_string("CIGaussianBlur")];
+            assert!(!blur.is_null());
+            let filters: Retained<AnyObject> = msg_send![class!(NSArray), arrayWithObject: blur];
+            let _: () = msg_send![&*backdrop, setFilters: &*filters];
+            let _: () = msg_send![&*root, addSublayer: &*backdrop];
+            let root = Retained::as_ptr(&root).cast_mut();
+
+            for radius in [60., 24., 0., 42.] {
+                remove_layer_background(root, Some(radius));
+                let filters: *mut AnyObject = msg_send![&*backdrop, filters];
+                let filter: *mut AnyObject = msg_send![filters, objectAtIndex: 0usize];
+                let value: *mut AnyObject =
+                    msg_send![filter, valueForKey: ns_string("inputRadius")];
+                let actual: f64 = msg_send![value, doubleValue];
+                assert_eq!(actual, radius);
+                let opacity: f32 = msg_send![root, opacity];
+                assert_eq!(opacity, 1.);
             }
         });
     }
