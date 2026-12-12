@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Rewrite the GPUI workspace for publication under the bezel-gpui-* names.
+
+Run on a `release` branch freshly cut from `dev`; the branch is generated
+output, never rebased. Usage: script/prepare-publish <version> [--dry-run]
+Verify the result with script/publish-gpui before publishing.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOTS = ("gpui", "gpui_platform")
+PREFIX = "bezel"
+FORK = "https://github.com/crabtalk/gpui"
+UPSTREAM = "https://github.com/zed-industries/gpui"
+COPYRIGHT = "Copyright 2022 - 2025 Zed Industries, Inc."
+MARKER = "> **NOTICE**"
+
+# Build scripts that read a sibling crate's sources, as `package -> (escaping
+# path, files read under it)`. gpui_platform_apple runs cbindgen over gpui's
+# geometry and scene types to emit the Metal shader header, and finds gpui at
+# `../gpui` or else by the package name `gpui`, which publication renames.
+#
+# `cargo publish` builds each tarball to verify it, so a path that escapes its
+# package fails after every crate ahead of it in the order is on crates.io and
+# its version is spent.
+VENDOR_BUILD_SRC = {
+    "gpui_platform_apple": ("../gpui", (
+        "src/gpui.rs",
+        "src/scene.rs",
+        "src/geometry.rs",
+        "src/color.rs",
+        "src/window.rs",
+        "src/platform.rs",
+    )),
+}
+
+INCLUDE = re.compile(r'include_(?:bytes|str)!\(\s*"([^"]+)"\s*\)')
+ESCAPING_LITERAL = re.compile(r'"(\.\./[^"]*)"')
+
+
+def notice(name, base):
+    """Apache-2.0 section 4(b): modified files must say they were modified."""
+    return f"""{MARKER}
+>
+> `{published(name)}` is a modified distribution of `{name}` from [zed-industries/gpui]({UPSTREAM}) — {COPYRIGHT}, licensed under the Apache License, Version 2.0.
+>
+> Modified by the bezel project; the modifications and their full source are at [crabtalk/gpui]({FORK}), based on upstream `{base}`.
+"""
+
+
+def published(name):
+    """gpui -> bezel-gpui, gpui_platform_macos -> bezel-gpui-platform-macos."""
+    if not name.startswith("gpui"):
+        sys.exit(f"{name}: every published package is a gpui package")
+    return f"{PREFIX}-{name.replace('_', '-')}"
+
+
+def escaping_includes(crate):
+    """Every `include_bytes!`/`include_str!` in the crate that resolves outside it.
+
+    `cargo package` ships only the crate directory, so such a path resolves in
+    the repository and is absent from the tarball.
+    """
+    for source in sorted(crate.rglob("*.rs")):
+        for match in INCLUDE.finditer(source.read_text()):
+            target = (source.parent / match.group(1)).resolve()
+            if not target.is_relative_to(crate):
+                yield source, match.group(1), target
+
+
+def vendor_includes(crate, root, dry):
+    """Copy what those macros reach into the crate, and repoint them at it.
+
+    The copy keeps its path from the repository root (`assets/fonts/…`), so a
+    file several crates include lands at the same place in each.
+    """
+    copied = set()
+    for source, literal, target in escaping_includes(crate):
+        dest = crate / target.relative_to(root)
+        rel = Path(os.path.relpath(dest, source.parent)).as_posix()
+        if dest not in copied:
+            print(f"    vendor {target.relative_to(root)}")
+            copied.add(dest)
+            if not dry:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(target, dest)
+        if not dry:
+            source.write_text(source.read_text().replace(f'"{literal}"', f'"{rel}"'))
+
+
+def escaping_build_paths(crate):
+    """Relative paths in the crate's build script that climb out of the package."""
+    build = crate / "build.rs"
+    if build.exists():
+        for match in ESCAPING_LITERAL.finditer(build.read_text()):
+            yield match.group(1)
+
+
+def vendor_build_src(crate, name, root, dry):
+    """Copy the sources a build script reads into the crate, and repoint it.
+
+    The copy lands at the escaping path's last component, so the literal loses
+    only its `../` and the paths joined onto it still resolve.
+    """
+    if name not in VENDOR_BUILD_SRC:
+        return
+    literal, files = VENDOR_BUILD_SRC[name]
+    build = crate / "build.rs"
+    text = build.read_text()
+    if f'"{literal}"' not in text:
+        sys.exit(f"{name}: build.rs no longer names {literal!r}; VENDOR_BUILD_SRC is stale")
+    source_dir = (crate / literal).resolve()
+    for rel in files:
+        source = source_dir / rel
+        if not source.exists():
+            sys.exit(f"{name}: build.rs source {source} is missing; VENDOR_BUILD_SRC is stale")
+        print(f"    vendor {source.relative_to(root)}")
+        if not dry:
+            dest = crate / Path(literal).name / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, dest)
+    if not dry:
+        build.write_text(text.replace(f'"{literal}"', f'"{Path(literal).name}"'))
+
+
+def strip_dev_deps(text):
+    """Published manifests carry no dev-dependencies.
+
+    gpui dev-depends on gpui_platform, which depends on gpui; once the rewrite
+    gives that entry a version, cargo demands it already exist on the registry
+    and no publish order can satisfy the cycle.
+    """
+    out, skipping = [], False
+    for line in text.splitlines(keepends=True):
+        if line.startswith("["):
+            skipping = bool(re.match(
+                r"^\[(target\.[^\]]*\.)?dev-dependencies(?:\.[^\]]+)?\]", line))
+        if not skipping:
+            out.append(line)
+    return "".join(out)
+
+
+def versionless_git_deps(root_text):
+    """Workspace deps declared by git with no version, which cargo refuses to
+    publish a manifest naming, even optionally."""
+    section = re.search(r"^\[workspace.dependencies\]\n(.*?)(?=^\[|\Z)",
+                        root_text, flags=re.M | re.S)
+    if section is None:
+        return set()
+    return {match.group(1) for match in re.finditer(
+        r"^([A-Za-z0-9_-]+) = \{([^}]*)\}", section.group(1), flags=re.M)
+        if "git = " in match.group(2) and "version = " not in match.group(2)}
+
+
+def closure(root):
+    """Workspace packages reachable from ROOTS across every target and feature.
+
+    A published manifest names every optional dependency, so each one must be
+    published too. Dev-dependencies are stripped from published manifests and
+    are not followed.
+    """
+    meta = json.loads(subprocess.run(
+        ["cargo", "metadata", "--locked", "--all-features", "--format-version", "1"],
+        cwd=root, capture_output=True, text=True, check=True,
+    ).stdout)
+    members = set(meta["workspace_members"])
+    by_id = {p["id"]: p for p in meta["packages"]}
+    deps = {
+        n["id"]: [d["pkg"] for d in n["deps"]
+                  if any(k["kind"] != "dev" for k in d["dep_kinds"])]
+        for n in meta["resolve"]["nodes"]
+    }
+    seen, stack = set(), [i for i in members if by_id[i]["name"] in ROOTS]
+    if not stack:
+        sys.exit("no unprepared GPUI roots; prepare from a fresh checkout")
+    while stack:
+        pkg = stack.pop()
+        if pkg in seen or pkg not in members:
+            continue
+        seen.add(pkg)
+        stack.extend(deps.get(pkg, []))
+    edges = {by_id[i]["name"]: [by_id[d]["name"] for d in deps[i] if d in seen]
+             for i in seen}
+    outside = sorted({by_id[i]["name"] for i in members} - {by_id[i]["name"] for i in seen})
+    return ({by_id[i]["name"]: Path(by_id[i]["manifest_path"]) for i in seen},
+            edges, outside, versionless_git_deps((root / "Cargo.toml").read_text()))
+
+
+def publish_order(edges):
+    """Depth-first post-order: every crate lands after everything it depends on."""
+    order, seen = [], set()
+
+    def visit(name):
+        if name in seen:
+            return
+        seen.add(name)
+        for dep in sorted(edges[name]):
+            visit(dep)
+        order.append(name)
+
+    for name in sorted(edges):
+        visit(name)
+    return order
+
+
+def ensure(text, field, value, overwrite):
+    """Set a [package] field, whether or not upstream declared one."""
+    line = f'{field} = "{value}"'
+    if re.search(rf"^{field}(\.workspace)? *=", text, flags=re.M):
+        return re.sub(rf"^{field}(\.workspace)? *= *.*$", line, text,
+                      count=1, flags=re.M) if overwrite else text
+    return re.sub(r'^(version(?:\.workspace)? = [^\n]*)$', rf"\1\n{line}", text,
+                  count=1, flags=re.M)
+
+
+def rewrite_member(text, name):
+    """Publish under the prefixed name; keep the lib name so no source changes."""
+    text = re.sub(rf'^name = "{re.escape(name)}"$',
+                  f'name = "{published(name)}"', text, count=1, flags=re.M)
+    # The workspace is `publish = false`, which every member inherits.
+    text = re.sub(r"^publish(\.workspace)? *= *(false|true)\n", "", text,
+                  count=1, flags=re.M)
+    text = ensure(text, "repository", FORK, overwrite=True)
+    text = ensure(text, "readme", "README.md", overwrite=False)
+    text = ensure(text, "license", "Apache-2.0", overwrite=False)
+    text = ensure(text, "description",
+                  f"{name} from zed-industries/gpui, republished for the bezel gpui fork",
+                  overwrite=False)
+    text = strip_dev_deps(text)
+
+    lib = name.replace("-", "_")
+    if re.search(r"^\[lib\]$", text, flags=re.M):
+        if not re.search(r"^\[lib\]\n(?:[a-z-]+ = .*\n)*?name = ", text, flags=re.M):
+            text = re.sub(r"^\[lib\]$", f'[lib]\nname = "{lib}"', text, count=1, flags=re.M)
+    else:
+        text = re.sub(r"^\[dependencies\]$", f'[lib]\nname = "{lib}"\n\n[dependencies]',
+                      text, count=1, flags=re.M)
+    return text
+
+
+def rewrite_root(text, names, version, outside):
+    """Point each workspace dep at its published package, pinned to `version`.
+
+    `[workspace.package]` carries the version every member inherits.
+    """
+    text = re.sub(r'^(\[workspace\.package\]\n(?:[^\[\n][^\n]*\n)*?)version = "[^"]*"$',
+                  rf'\1version = "{version}"', text, count=1, flags=re.M)
+    for name in names:
+        entry = None
+        for match in re.finditer(r'^([A-Za-z0-9_-]+) = \{([^}]*)\}$', text, flags=re.M):
+            package = re.search(r'package = "([^"]+)"', match.group(2))
+            if (package.group(1) if package else match.group(1)) == name \
+                    and "path = " in match.group(2):
+                entry = match
+                break
+        if entry is None:
+            print(f"  ! no workspace dep entry for {name}", file=sys.stderr)
+            continue
+        body = re.sub(r'\s*(?:version|package) = "[^"]*",?', "", entry.group(2))
+        body = body.strip().rstrip(",")
+        new = (f'{entry.group(1)} = {{ package = "{published(name)}", {body}, '
+               f'version = "={version}" }}')
+        text = text[:entry.start()] + new + text[entry.end():]
+
+    # Every workspace member outside the published set, named explicitly:
+    # `script/publish-gpui` publishes the members this list leaves.
+    listed = "".join(f'    "{n}",\n' for n in outside)
+    text += f"\n[workspace.metadata.conta]\nignore = [\n{listed}]\n"
+    return text
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if len(args) != 1:
+        sys.exit(__doc__)
+    dry = "--dry-run" in sys.argv
+
+    root = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"],
+                               capture_output=True, text=True, check=True).stdout.strip())
+
+    # The release names the upstream commit it forks from, `+gpui.<base>`, the
+    # way openssl-src's `+3.6.3` names the OpenSSL it wraps.
+    subprocess.run(["git", "fetch", "--quiet", UPSTREAM,
+                    "+main:refs/remotes/upstream/main"], cwd=root, check=True)
+    merge_base = subprocess.run(["git", "merge-base", "upstream/main", "dev"], cwd=root,
+                                capture_output=True, text=True, check=True).stdout.strip()
+    base = subprocess.run(["git", "rev-parse", "--short=6", merge_base], cwd=root,
+                          capture_output=True, text=True, check=True).stdout.strip()
+    version = f"{args[0].split('+')[0]}+gpui.{base}"
+
+    crates, edges, outside, versionless = closure(root)
+    unpublishable = sorted(
+        f"{name}: {dep}" for name, manifest in crates.items()
+        for dep in versionless
+        if re.search(rf"^{re.escape(dep)}(?:\.workspace\s*=|\s*=)",
+                     strip_dev_deps(manifest.read_text()), flags=re.M))
+    if unpublishable:
+        sys.exit("dependencies have no publishable registry version:\n  "
+                 + "\n  ".join(unpublishable))
+    print(f"{len(crates)} crates -> {PREFIX}-* @ {version}\n")
+
+    for name, manifest in sorted(crates.items()):
+        new = rewrite_member(manifest.read_text(), name)
+        readme = manifest.parent / "README.md"
+        body = readme.read_text() if readme.exists() else f"# {published(name)}\n"
+        print(f"  {name:24} -> {published(name):30} "
+              f"README {'prepend' if readme.exists() else 'create'}")
+        if not dry:
+            manifest.write_text(new)
+            # Upstream's crate READMEs link to the repository's; each crate
+            # gets a file of its own to carry its notice.
+            readme.unlink(missing_ok=True)
+            readme.write_text(body if MARKER in body else f"{notice(name, base)}\n{body}")
+        vendor_includes(manifest.parent, root, dry)
+        vendor_build_src(manifest.parent, name, root, dry)
+
+    root_manifest = root / "Cargo.toml"
+    new_root = rewrite_root(root_manifest.read_text(), sorted(crates), version, outside)
+    if not dry:
+        root_manifest.write_text(new_root)
+        # The tarball is what ships, so the invariant is checked against what it
+        # will hold rather than trusted to the steps above.
+        escaped = [f"{name}: {literal}" for name, manifest in sorted(crates.items())
+                   for _, literal, _ in escaping_includes(manifest.parent)]
+        escaped += [f"{name}: build.rs {literal}" for name, manifest in sorted(crates.items())
+                    for literal in escaping_build_paths(manifest.parent)]
+        if escaped:
+            sys.exit("path escapes its package after vendoring:\n  " + "\n  ".join(escaped))
+
+    print("\npublish order:")
+    for i, name in enumerate(publish_order(edges), 1):
+        print(f"  {i:2}. {published(name)}")
+    if dry:
+        print("\n(dry run — nothing written)")
+
+
+if __name__ == "__main__":
+    main()
