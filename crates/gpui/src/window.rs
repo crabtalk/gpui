@@ -7499,6 +7499,17 @@ impl Window {
             return;
         }
 
+        // A drag whose release the window was never sent ends at the first move without the
+        // left button held.
+        if cx.has_active_drag()
+            && event
+                .downcast_ref::<MouseMoveEvent>()
+                .is_some_and(|event| !event.dragging())
+        {
+            cx.active_drag = None;
+            self.refresh();
+        }
+
         let mut mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
 
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
@@ -12574,6 +12585,95 @@ mod tests {
             cursor_observer.test_platform().cursor_style(),
             CursorStyle::IBeam
         );
+    }
+
+    struct DragHandle;
+
+    impl Render for DragHandle {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .id("drag-handle")
+                    .w(px(40.))
+                    .h(px(20.))
+                    .on_drag((), |_, _, _, cx| cx.new(|_| Empty)),
+            )
+        }
+    }
+
+    fn press_drag_handle(window: &mut Window, cx: &mut crate::App) {
+        let handle_position = point(px(10.), px(10.));
+        window.hovered.set(true);
+        window.active.set(true);
+        window.draw(cx).clear(cx);
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: handle_position,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseDownEvent {
+                position: handle_position,
+                button: MouseButton::Left,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+    }
+
+    #[gpui::test]
+    fn test_move_without_a_held_button_starts_no_drag(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| DragHandle);
+        let update_result = cx.update_window(window.into(), |_, window, cx| {
+            press_drag_handle(window, cx);
+            // The release went elsewhere: the next move reports no button.
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(30.), px(10.)),
+                    pressed_button: None,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+        });
+        assert!(update_result.is_ok(), "{update_result:?}");
+    }
+
+    #[gpui::test]
+    fn test_move_without_a_held_button_ends_the_drag(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| DragHandle);
+        let update_result = cx.update_window(window.into(), |_, window, cx| {
+            press_drag_handle(window, cx);
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(30.), px(10.)),
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(cx.has_active_drag());
+            window.draw(cx).clear(cx);
+            // The release went elsewhere: the next move reports no button.
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(50.), px(10.)),
+                    pressed_button: None,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+        });
+        assert!(update_result.is_ok(), "{update_result:?}");
     }
 
     #[gpui::test]

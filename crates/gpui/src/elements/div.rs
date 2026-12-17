@@ -3145,6 +3145,7 @@ impl Interactivity {
                         let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                         if let Some(mouse_down) = pending_mouse_down.clone()
                             && !cx.has_active_drag()
+                            && event.dragging()
                             && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD
                             && let Some(listener) = drag_listener.take()
                             && mouse_down.button == MouseButton::Left

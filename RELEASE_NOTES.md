@@ -89,6 +89,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui: A mouse move without the left button held no longer starts a drag, and ends one whose release the window was never sent.
 - gpui: An svg sprite no longer samples past its atlas tile into the one packed next to it.
 - gpui: Once the pointer leaves the window, the last position it had no longer hit-tests as hovered.
 - gpui: An image with an auto height keeps its proportions when a maximum width narrows it.
