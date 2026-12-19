@@ -401,6 +401,8 @@ impl Materials {
                     )?;
                     arranged.push(clip);
                 }
+                // iOS attaches no native views.
+                CompositionNode::NativeView { .. } => {}
             }
         }
         for view in target.subviews() {

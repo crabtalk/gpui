@@ -1,6 +1,6 @@
 use gpui::{
-    BorderStyle, Bounds, ContentMask, Corners, DrawOrder, Edges, GlobalElementId, PrimitiveBatch,
-    Quad, ScaledPixels, Scene,
+    BorderStyle, Bounds, ContentMask, Corners, DrawOrder, Edges, GlobalElementId, HitboxId,
+    NativeViewId, PaintNativeView, PrimitiveBatch, Quad, ScaledPixels, Scene,
     native_material::{CompositionNode, MaterialState, MaterialStyle, NativeMaterial},
     point, px, size,
 };
@@ -44,7 +44,9 @@ fn material(bounds: Bounds<ScaledPixels>) -> NativeMaterial {
 fn gpu_orders(node: &CompositionNode) -> std::ops::Range<DrawOrder> {
     match node {
         CompositionNode::Gpu { orders, .. } => orders.clone(),
-        CompositionNode::Material { .. } => panic!("expected GPU drawing, found a material"),
+        CompositionNode::Material { .. } | CompositionNode::NativeView { .. } => {
+            panic!("expected GPU drawing, found {node:?}")
+        }
     }
 }
 
@@ -151,6 +153,64 @@ fn materials_nest() {
         panic!("unexpected nesting {children:?}");
     };
     assert!(gpu_orders(&inner.nodes[0]).contains(&scene.quads[0].order));
+}
+
+fn native_view(id: u64, bounds: Bounds<ScaledPixels>) -> PaintNativeView {
+    PaintNativeView {
+        order: 0,
+        id: NativeViewId::for_test(id),
+        hitbox_id: HitboxId::placeholder(),
+        bounds,
+        content_mask: ContentMask::new(rect(0., 1000.)),
+        background: gpui::transparent_black(),
+    }
+}
+
+#[test]
+fn native_views_after_a_material_stack_where_they_were_painted() {
+    let mut scene = Scene::default();
+    scene.insert_primitive(native_view(0, rect(0., 100.)));
+    scene.insert_primitive(quad(rect(0., 100.)));
+    scene.begin_native_material(material(rect(0., 50.)));
+    scene.insert_primitive(native_view(1, rect(10., 20.)));
+    scene.insert_primitive(quad(rect(10., 10.)));
+    scene.end_native_material();
+    scene.insert_primitive(native_view(2, rect(200., 100.)));
+    scene.insert_primitive(quad(rect(200., 10.)));
+    scene.finish();
+    let [before, inside, after] = [0, 1, 2].map(|index| scene.native_views[index].order);
+
+    let composition = scene.composition();
+    let [
+        below,
+        CompositionNode::Material { children, .. },
+        CompositionNode::NativeView { native_view: 2 },
+        above,
+    ] = composition.nodes.as_slice()
+    else {
+        panic!("unexpected composition {composition:?}");
+    };
+    // Shown through the window's own layer.
+    assert!(gpu_orders(below).contains(&before));
+    assert!(gpu_orders(above).contains(&scene.quads[2].order));
+    assert!(!gpu_orders(above).contains(&after));
+    let [CompositionNode::NativeView { native_view: 1 }, held] = children.nodes.as_slice() else {
+        panic!("unexpected children {children:?}");
+    };
+    assert!(gpu_orders(held).contains(&scene.quads[1].order));
+    assert!(!gpu_orders(held).contains(&inside));
+}
+
+#[test]
+fn native_views_without_materials_stay_in_the_window_layer() {
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad(rect(0., 100.)));
+    scene.insert_primitive(native_view(0, rect(0., 100.)));
+    scene.insert_primitive(quad(rect(0., 10.)));
+    scene.finish();
+    let composition = scene.composition();
+    assert_eq!(composition.nodes.len(), 1);
+    assert_eq!(gpu_orders(&composition.nodes[0]), 0..DrawOrder::MAX);
 }
 
 #[test]

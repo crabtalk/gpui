@@ -39,6 +39,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Breaking changes
 
+- gpui: `CompositionNode` has a `NativeView` variant, a native view painted after the first material, which a platform stacks at that place in the plan.
 - gpui: `Primitive` has a `MaterialBoundary` variant, where a material starts or ends, which renderers don't draw.
 - gpui: `Shadow` has `element_bounds` and `element_corner_radii`, the shape a drop shadow cuts out of itself; leave them empty to cut nothing out. Renderers outside this repository read eight more words in each shadow. `Primitive` and `PrimitiveBatch` have a `BackdropBlur` variant, which a renderer without glass ignores.
 - gpui: `ContentMask` has `corner_radii`, and an element with `overflow` hidden clips its children to its rounded shape, inset by its border. Build a rectangular mask with `ContentMask::new`. Every primitive's GPU layout carries the corners, so renderers outside this repository read four more words after each content mask.
@@ -89,6 +90,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui_platform_macos: A native view painted after a material is stacked among the composited layers, so the window's drawing beneath it no longer covers it.
 - gpui: A mouse move without the left button held no longer starts a drag, and ends one whose release the window was never sent.
 - gpui: An svg sprite no longer samples past its atlas tile into the one packed next to it.
 - gpui: Once the pointer leaves the window, the last position it had no longer hit-tests as hovered.

@@ -1587,10 +1587,17 @@ impl MacWindow {
             this.renderer.draw(scene);
             return;
         };
-        match materials.draw(gpui_view, &mut this.renderer, scene, scale) {
+        match materials.draw(
+            gpui_view,
+            &mut this.renderer,
+            &mut this.native_views,
+            scene,
+            scale,
+        ) {
             Ok(()) => this.composition_error = None,
             Err(error) => {
                 log::error!("refused to composite materials: {error:#}");
+                this.native_views.gather(gpui_view, &[]);
                 materials.clear();
                 this.composition_error = Some(format!("{error:#}"));
                 this.renderer.draw(scene);
@@ -2373,11 +2380,14 @@ impl PlatformWindow for MacWindow {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
         }
-        let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
         if scene.native_materials.is_empty() {
-            if let Some(materials) = &mut this.materials {
+            let state = &mut *this;
+            if let Some(materials) = &mut state.materials {
+                // SAFETY: the window state owns its GPUI view, used on the main thread.
+                let gpui_view = unsafe { state.native_view.cast::<NSView>().as_ref() };
+                state.native_views.gather(gpui_view, &[]);
                 materials.clear();
             }
             this.composition_error = None;
@@ -2385,6 +2395,8 @@ impl PlatformWindow for MacWindow {
         } else {
             self.draw_materials(&mut this, scene);
         }
+        // After drawing, which decides where each view's container is.
+        let native_view_layout = native_views::plan_layout(&this, scene);
         let pending_show = this
             .pending_show
             .take()

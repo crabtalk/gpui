@@ -416,8 +416,9 @@ impl Scene {
     /// How a platform stacks this frame. The first node is always the GPUI
     /// drawing beneath every material, which the window draws into its own
     /// layer; after it come the materials painted outside any other, each with
-    /// what is painted inside it, and the GPUI drawing between and after them.
-    /// A scene without materials is that first node alone, holding every order.
+    /// what is painted inside it, the native views painted after the first of
+    /// them, and the GPUI drawing between and after them. A scene without
+    /// materials is that first node alone, holding every order.
     /// Call after [`Self::finish`].
     pub fn composition(&self) -> Composition {
         let mut composition = self.compose(None);
@@ -445,15 +446,55 @@ impl Scene {
             .filter(|&index| self.native_materials[index].parent == scope)
             .collect();
         children.sort_by_key(|&index| self.native_materials[index].order);
+        // Native views in the window's own layer stay in it.
+        let first_split = match scope {
+            Some(_) => start,
+            None => children
+                .first()
+                .map_or(DrawOrder::MAX, |&index| self.native_materials[index].order),
+        };
+        let inside_child = |order: DrawOrder| {
+            children.iter().any(|&index| {
+                let material = &self.native_materials[index];
+                material.order < order && order < material.end_order
+            })
+        };
+        let mut splits: Vec<(DrawOrder, CompositionNode)> = children
+            .iter()
+            .map(|&index| {
+                (
+                    self.native_materials[index].order,
+                    CompositionNode::Material {
+                        material: index,
+                        children: self.compose(Some(index)),
+                    },
+                )
+            })
+            .chain(
+                self.native_views
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, native_view)| {
+                        native_view.order >= first_split
+                            && native_view.order < end
+                            && !inside_child(native_view.order)
+                    })
+                    .map(|(native_view, painted)| {
+                        (painted.order, CompositionNode::NativeView { native_view })
+                    }),
+            )
+            .collect();
+        splits.sort_by_key(|(order, _)| *order);
         let mut nodes = Vec::new();
-        for index in children {
-            let material = &self.native_materials[index];
-            self.push_gpu(&mut nodes, start..material.order, scope.is_none());
-            nodes.push(CompositionNode::Material {
-                material: index,
-                children: self.compose(Some(index)),
-            });
-            start = material.end_order + 1;
+        for (order, node) in splits {
+            self.push_gpu(&mut nodes, start..order, scope.is_none());
+            start = match &node {
+                CompositionNode::Material { material, .. } => {
+                    self.native_materials[*material].end_order + 1
+                }
+                CompositionNode::Gpu { .. } | CompositionNode::NativeView { .. } => order + 1,
+            };
+            nodes.push(node);
         }
         self.push_gpu(&mut nodes, start..end, scope.is_none());
         Composition { nodes }

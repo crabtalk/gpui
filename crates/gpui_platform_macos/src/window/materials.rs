@@ -5,17 +5,19 @@
 //! a view of its own, each material hosts an AppKit effect view with the GPUI
 //! drawing painted inside it, in layers of its own, and the drawing between
 //! and after materials goes in layers between them. Every layer of a frame is
-//! presented in one Core Animation transaction.
+//! presented in one Core Animation transaction. A native view painted after
+//! the first material has its container stacked among these views, at its
+//! place in the plan.
 //!
 //! Fragment shaders read a target's pixel position as scene coordinates, so a
 //! layer's target starts at the window's origin and reaches to the far corner
 //! of what it holds.
 
-use crate::window_appearance::window_appearance_from_native;
+use crate::{window::native_views::NativeViews, window_appearance::window_appearance_from_native};
 use anyhow::{Context as _, Result, ensure};
 use block2::RcBlock;
 use gpui::{
-    Bounds, GlobalElementId, Pixels, Point, Rgba, Scene,
+    Bounds, GlobalElementId, NativeViewId, Pixels, Point, Rgba, Scene,
     native_material::{CompositionNode, MaterialState, MaterialStyle, NativeMaterial},
 };
 use gpui_platform_apple::metal_renderer::MetalRenderer;
@@ -372,11 +374,12 @@ impl Materials {
     }
 
     /// Draws `scene`, which has materials, across the window's layer and the
-    /// composition's.
+    /// composition's, and stacks the native views the plan places there.
     pub(super) fn draw(
         &mut self,
         gpui_view: &NSView,
         renderer: &mut MetalRenderer,
+        native_views: &mut NativeViews,
         scene: &Scene,
         scale: f32,
     ) -> Result<()> {
@@ -397,6 +400,11 @@ impl Materials {
         let [CompositionNode::Gpu { orders, .. }, rest @ ..] = composition.nodes.as_slice() else {
             anyhow::bail!("a composition starts with the window's own layer");
         };
+        let mut placed = Vec::new();
+        placed_native_views(rest, scene, &mut placed);
+        // Before the composition's views are rearranged, so that none leaves
+        // the window on its way.
+        native_views.gather(gpui_view, &placed);
 
         let presents_with_transaction = renderer.presents_with_transaction();
         CATransaction::begin();
@@ -412,6 +420,7 @@ impl Materials {
             &root,
             Point::default(),
             renderer,
+            native_views,
             scene,
             scale,
             mtm,
@@ -430,7 +439,8 @@ impl Materials {
         Ok(())
     }
 
-    /// Hides the composition, for frames without materials.
+    /// Hides the composition, for frames without materials. Gather the native
+    /// views first.
     pub(super) fn clear(&mut self) {
         self.root.setHidden(true);
         self.hosts.clear();
@@ -447,6 +457,7 @@ impl Materials {
         target: &NSView,
         origin: Point<Pixels>,
         renderer: &mut MetalRenderer,
+        native_views: &NativeViews,
         scene: &Scene,
         scale: f32,
         mtm: MainThreadMarker,
@@ -506,6 +517,7 @@ impl Materials {
                         &content,
                         content_origin,
                         renderer,
+                        native_views,
                         scene,
                         scale,
                         mtm,
@@ -513,10 +525,41 @@ impl Materials {
                     )?;
                     arranged.push(Retained::into_super(clip));
                 }
+                CompositionNode::NativeView { native_view } => {
+                    let id = scene.native_views[*native_view].id;
+                    let Some(container) = native_views.container(id) else {
+                        continue;
+                    };
+                    // SAFETY: The container is retained, on the main thread.
+                    let superview = unsafe { container.superview() };
+                    if superview.as_deref() != Some(target) {
+                        // The layout places it once it is here; until then it
+                        // stays where it was on screen.
+                        container.setFrame(
+                            target.convertRect_fromView(container.frame(), superview.as_deref()),
+                        );
+                    }
+                    arranged.push(container.clone());
+                }
             }
         }
         target.setSubviews(&NSArray::from_retained_slice(&arranged));
         Ok(())
+    }
+}
+
+/// Collects the native views `nodes` stack.
+fn placed_native_views(nodes: &[CompositionNode], scene: &Scene, placed: &mut Vec<NativeViewId>) {
+    for node in nodes {
+        match node {
+            CompositionNode::Gpu { .. } => {}
+            CompositionNode::Material { children, .. } => {
+                placed_native_views(&children.nodes, scene, placed)
+            }
+            CompositionNode::NativeView { native_view } => {
+                placed.push(scene.native_views[*native_view].id)
+            }
+        }
     }
 }
 

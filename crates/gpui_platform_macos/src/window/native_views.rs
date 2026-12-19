@@ -1,5 +1,9 @@
 //! Composites platform views beneath a window's GPUI content.
 //!
+//! A native view painted after a material is stacked among the composition's
+//! views instead (see `materials`), and returns beneath the GPUI view once a
+//! frame doesn't place it there.
+//!
 //! GPUI's focus decides which view receives keyboard input: the window's first
 //! responder is the native view whose handle GPUI has focused, and GPUI's own
 //! view otherwise. The overrides here keep AppKit from moving it anywhere else,
@@ -141,6 +145,39 @@ impl Placement {
 }
 
 impl NativeViews {
+    /// The container of the view `id`, which the composition stacks.
+    pub(super) fn container(&self, id: NativeViewId) -> Option<&Retained<NSView>> {
+        self.views
+            .iter()
+            .find(|attached| attached.id == id)
+            .map(|attached| &attached.container)
+    }
+
+    /// Puts every container the composition doesn't place, `kept`, back
+    /// beneath `gpui_view`, and has the next layout restack them.
+    pub(super) fn gather(&mut self, gpui_view: &NSView, kept: &[NativeViewId]) {
+        // SAFETY: The GPUI view is in the window's content view on the main thread.
+        let Some(content_view) = (unsafe { gpui_view.superview() }) else {
+            return;
+        };
+        for attached in &self.views {
+            // SAFETY: The container is retained, and this runs on the main thread.
+            let superview = unsafe { attached.container.superview() };
+            if kept.contains(&attached.id) || superview.as_ref() == Some(&content_view) {
+                continue;
+            }
+            let frame =
+                content_view.convertRect_fromView(attached.container.frame(), superview.as_deref());
+            content_view.addSubview_positioned_relativeTo(
+                &attached.container,
+                NSWindowOrderingMode::Below,
+                Some(gpui_view),
+            );
+            attached.container.setFrame(frame);
+            self.stacking.clear();
+        }
+    }
+
     fn shown(&self, id: NativeViewId) -> Option<&AttachedView> {
         self.views
             .iter()
@@ -387,6 +424,8 @@ pub(super) fn plan_layout(state: &MacWindowState, scene: &Scene) -> Layout {
     let scale_factor = state.scale_factor() as f64;
     // SAFETY: The GPUI view is live for as long as the window state.
     let gpui_frame: NSRect = unsafe { msg_send![state.native_view.as_ptr(), frame] };
+    // SAFETY: As above.
+    let content_view: *mut AnyObject = unsafe { msg_send![state.native_view.as_ptr(), superview] };
     let gpui_frame = [
         gpui_frame.origin.x,
         gpui_frame.origin.y,
@@ -408,7 +447,11 @@ pub(super) fn plan_layout(state: &MacWindowState, scene: &Scene) -> Layout {
                     gpui_frame,
                 )
             });
-        if attached.placement != placement {
+        // SAFETY: The container is retained, and drawing runs on the main thread.
+        let composited = unsafe { attached.container.superview() }.is_some_and(|superview| {
+            Retained::as_ptr(&superview).cast::<AnyObject>() != content_view
+        });
+        if attached.placement != placement || composited && placement.is_some() {
             placements.push((attached.id, placement));
         }
     }
@@ -480,10 +523,20 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
     let to_rect = |[x, y, width, height]: [f64; 4]| {
         NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
     };
+    // SAFETY: The GPUI view is live, and drawing runs on the main thread.
+    let content_view: Option<Retained<NSView>> = unsafe { msg_send![gpui_view, superview] };
     for (view, container, placement) in placements {
         match placement {
             Some(placement) => {
-                container.setFrame(to_rect(placement.container));
+                let frame = to_rect(placement.container);
+                // SAFETY: The container is retained, on the main thread.
+                let frame = match unsafe { container.superview() } {
+                    Some(superview) if Some(&superview) != content_view.as_ref() => {
+                        superview.convertRect_fromView(frame, content_view.as_deref())
+                    }
+                    _ => frame,
+                };
+                container.setFrame(frame);
                 view.setFrame(to_rect(placement.view));
                 container.setHidden(false);
             }
@@ -827,7 +880,21 @@ extern "C" fn hit_test(this: &AnyObject, _: Sel, point: NSPoint) -> *mut AnyObje
         {
             let position_in_window: NSPoint =
                 msg_send![superview, convertPoint: point, toView: ptr::null::<AnyObject>()];
-            if hit_test_native_view(&window_state, position_in_window).is_some() {
+            if let Some(id) = hit_test_native_view(&window_state, position_in_window) {
+                // A container the composition stacks isn't beneath this view,
+                // where AppKit looks next.
+                let container = window_state
+                    .try_lock()
+                    .and_then(|lock| lock.native_views.container(id).cloned());
+                if let Some(container) = container
+                    && let Some(parent) = container.superview()
+                    && Retained::as_ptr(&parent).cast::<AnyObject>() != superview
+                {
+                    let point: NSPoint =
+                        msg_send![&*parent, convertPoint: point, fromView: superview];
+                    let hit: *mut NSView = msg_send![&*container, hitTest: point];
+                    return hit.cast();
+                }
                 return ptr::null_mut();
             }
         }

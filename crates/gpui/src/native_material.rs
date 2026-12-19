@@ -109,4 +109,11 @@ pub enum CompositionNode {
         /// What it hosts, back to front.
         children: Composition,
     },
+    /// A native view, stacked where it was painted. A native view painted
+    /// before the first material outside any other is in the first node
+    /// instead, shown through an opening in the window's own layer.
+    NativeView {
+        /// The view, as an index into the scene's `native_views`.
+        native_view: usize,
+    },
 }
