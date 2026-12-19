@@ -13,7 +13,32 @@ mod test;
 mod derive_inspector_reflection;
 
 use proc_macro::TokenStream;
+use proc_macro_crate::FoundCrate;
+use quote::{format_ident, quote};
 use syn::{DeriveInput, Ident};
+
+/// The path expanded code names gpui by: the calling crate's own dependency
+/// on gpui, under whatever key it has, or else the `gpui` that bezel
+/// re-exports, for a crate that depends on bezel alone.
+fn gpui_path() -> proc_macro2::TokenStream {
+    for package in ["gpui", "bezel-gpui"] {
+        match proc_macro_crate::crate_name(package) {
+            Ok(FoundCrate::Itself) => return quote!(::gpui),
+            Ok(FoundCrate::Name(name)) => {
+                let name = format_ident!("{name}");
+                return quote!(::#name);
+            }
+            Err(_) => {}
+        }
+    }
+    match proc_macro_crate::crate_name("bezel") {
+        Ok(FoundCrate::Name(name)) => {
+            let name = format_ident!("{name}");
+            quote!(::#name::gpui)
+        }
+        Ok(FoundCrate::Itself) | Err(_) => quote!(::gpui),
+    }
+}
 
 /// `Action` derive macro - see the trait documentation for details.
 #[proc_macro_derive(Action, attributes(action))]

@@ -13,7 +13,13 @@
 //! layer's target starts at the window's origin and reaches to the far corner
 //! of what it holds.
 
-use crate::{window::native_views::NativeViews, window_appearance::window_appearance_from_native};
+use crate::{
+    window::{
+        MacWindowState,
+        native_views::{self, NativeViews},
+    },
+    window_appearance::window_appearance_from_native,
+};
 use anyhow::{Context as _, Result, ensure};
 use block2::RcBlock;
 use gpui::{
@@ -35,7 +41,12 @@ use objc2_app_kit::{
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{NSArray, NSEdgeInsets, NSObjectProtocol, NSPoint, NSRect, NSSize};
 use objc2_quartz_core::{CAMetalLayer, CAShapeLayer, CATransaction};
-use std::{cell::RefCell, mem, rc::Rc};
+use parking_lot::Mutex;
+use std::{
+    cell::RefCell,
+    mem,
+    rc::{Rc, Weak},
+};
 
 /// What a material's content view reports its appearance to, and what it
 /// calls when that changes.
@@ -93,6 +104,43 @@ impl MaterialView {
                 changed();
             }
         }
+    }
+}
+
+define_class!(
+    /// The view the composition is stacked in. The pointer passes through it
+    /// to the GPUI view beneath, but for a native view stacked inside it where
+    /// GPUI routes the point to that view.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GPUICompositionRoot"]
+    #[ivars = Weak<Mutex<MacWindowState>>]
+    struct CompositionRoot;
+
+    unsafe impl NSObjectProtocol for CompositionRoot {}
+
+    impl CompositionRoot {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            let window_state = self.ivars().upgrade();
+            window_state.and_then(|window_state| native_views::stacked_hit(&window_state, self, point))
+        }
+    }
+);
+
+impl CompositionRoot {
+    fn new(window_state: Weak<Mutex<MacWindowState>>, mtm: MainThreadMarker) -> Retained<Self> {
+        let view = Self::alloc(mtm).set_ivars(window_state);
+        // SAFETY: initializes a newly allocated NSView subclass.
+        let view: Retained<Self> = unsafe { msg_send![super(view), initWithFrame: NSRect::ZERO] };
+        view.setWantsLayer(true);
+        view.setAutoresizesSubviews(false);
+        view
     }
 }
 
@@ -346,7 +394,7 @@ struct Overlay {
 
 /// The views a window's materials and the layers among them are drawn in.
 pub(super) struct Materials {
-    root: Retained<MaterialView>,
+    root: Retained<CompositionRoot>,
     hosts: Vec<Host>,
     overlays: Vec<Overlay>,
     changed: Rc<dyn Fn()>,
@@ -355,8 +403,13 @@ pub(super) struct Materials {
 impl Materials {
     /// Composition views above `gpui_view`, among its siblings. `changed`
     /// asks for a frame when a host's appearance changes.
-    pub(super) fn new(gpui_view: &NSView, changed: Rc<dyn Fn()>, mtm: MainThreadMarker) -> Self {
-        let root = MaterialView::new(mtm);
+    pub(super) fn new(
+        gpui_view: &NSView,
+        window_state: Weak<Mutex<MacWindowState>>,
+        changed: Rc<dyn Fn()>,
+        mtm: MainThreadMarker,
+    ) -> Self {
+        let root = CompositionRoot::new(window_state, mtm);
         // SAFETY: the GPUI view is in the window's content view on the main thread.
         if let Some(parent) = unsafe { gpui_view.superview() } {
             parent.addSubview_positioned_relativeTo(
@@ -457,7 +510,7 @@ impl Materials {
         target: &NSView,
         origin: Point<Pixels>,
         renderer: &mut MetalRenderer,
-        native_views: &NativeViews,
+        native_views: &mut NativeViews,
         scene: &Scene,
         scale: f32,
         mtm: MainThreadMarker,
@@ -527,7 +580,7 @@ impl Materials {
                 }
                 CompositionNode::NativeView { native_view } => {
                     let id = scene.native_views[*native_view].id;
-                    let Some(container) = native_views.container(id) else {
+                    let Some(container) = native_views.container(id).cloned() else {
                         continue;
                     };
                     // SAFETY: The container is retained, on the main thread.
@@ -538,8 +591,9 @@ impl Materials {
                         container.setFrame(
                             target.convertRect_fromView(container.frame(), superview.as_deref()),
                         );
+                        native_views.moved(id);
                     }
-                    arranged.push(container.clone());
+                    arranged.push(container);
                 }
             }
         }

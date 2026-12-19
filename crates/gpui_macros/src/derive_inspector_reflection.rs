@@ -38,6 +38,7 @@ pub fn derive_inspector_reflection(_args: TokenStream, input: TokenStream) -> To
 }
 
 fn generate_reflected_trait(trait_item: ItemTrait) -> TokenStream {
+    let gpui = crate::gpui_path();
     let trait_name = &trait_item.ident;
     let vis = &trait_item.vis;
 
@@ -46,7 +47,7 @@ fn generate_reflected_trait(trait_item: ItemTrait) -> TokenStream {
     let inspector_reflection_path = if is_called_from_gpui_crate(call_site) {
         quote! { crate::inspector_reflection }
     } else {
-        quote! { ::gpui::inspector_reflection }
+        quote! { #gpui::inspector_reflection }
     };
 
     // Collect method information for methods of form fn name(self) -> Self or fn name(mut self) -> Self

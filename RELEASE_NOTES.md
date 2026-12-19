@@ -78,6 +78,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui_macros: The derives and attribute macros name gpui by the calling crate's own dependency on it, whatever its key, or as `bezel::gpui` in a crate that depends on bezel alone, instead of always as `::gpui`.
 - gpui: A cached view keeps its cache when an ancestor view renders again, instead of rendering again with it.
 - gpui: Fail to load images that would decode to more than 512 MiB, or to more than 128 MiB per animation frame, instead of allocating memory for them. ([#291](https://github.com/zed-industries/gpui/pull/291))
 - gpui_platform_apple: Debug builds that compile `test-support` no longer turn off `framebufferOnly` on window layers, so they present windows the same way release builds do. `Window::render_to_image` renders offscreen and never needed it. ([#354](https://github.com/zed-industries/gpui/pull/354))
@@ -91,6 +92,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Fixed
 
 - gpui_platform_macos: A native view painted after a material is stacked among the composited layers, so the window's drawing beneath it no longer covers it.
+- gpui_platform_macos: The pointer over a native view stacked among materials no longer overflows the stack: the composition's view answers AppKit's hit test for it, and the GPUI view's hit test returns only its own descendants again. 0.4.2 crashed this way.
 - gpui: A mouse move without the left button held no longer starts a drag, and ends one whose release the window was never sent.
 - gpui: An svg sprite no longer samples past its atlas tile into the one packed next to it.
 - gpui: Once the pointer leaves the window, the last position it had no longer hit-tests as hovered.

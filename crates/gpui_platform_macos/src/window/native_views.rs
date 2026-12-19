@@ -84,6 +84,9 @@ pub(super) struct NativeViews {
     passed_up_key_equivalent: Option<Retained<AnyObject>>,
     /// The views the last scene showed, from back to front.
     stacking: Vec<NativeViewId>,
+    /// The views whose containers changed superview since the last layout,
+    /// which places them again in their new one.
+    moved: Vec<NativeViewId>,
     /// The color the window was last given behind its native views.
     pub(super) background: Option<Rgba>,
     pub(super) hit_test_callback: Option<HitTestCallback>,
@@ -153,6 +156,13 @@ impl NativeViews {
             .map(|attached| &attached.container)
     }
 
+    /// Notes that the container of `id` changed superview.
+    pub(super) fn moved(&mut self, id: NativeViewId) {
+        if !self.moved.contains(&id) {
+            self.moved.push(id);
+        }
+    }
+
     /// Puts every container the composition doesn't place, `kept`, back
     /// beneath `gpui_view`, and has the next layout restack them.
     pub(super) fn gather(&mut self, gpui_view: &NSView, kept: &[NativeViewId]) {
@@ -175,6 +185,9 @@ impl NativeViews {
             );
             attached.container.setFrame(frame);
             self.stacking.clear();
+            if !self.moved.contains(&attached.id) {
+                self.moved.push(attached.id);
+            }
         }
     }
 
@@ -417,15 +430,14 @@ pub(super) struct Layout {
 }
 
 /// Works out which attached views the scene moves, shows, hides, or restacks.
-pub(super) fn plan_layout(state: &MacWindowState, scene: &Scene) -> Layout {
+pub(super) fn plan_layout(state: &mut MacWindowState, scene: &Scene) -> Layout {
+    let moved = std::mem::take(&mut state.native_views.moved);
     if state.native_views.views.is_empty() {
         return Layout::default();
     }
     let scale_factor = state.scale_factor() as f64;
     // SAFETY: The GPUI view is live for as long as the window state.
     let gpui_frame: NSRect = unsafe { msg_send![state.native_view.as_ptr(), frame] };
-    // SAFETY: As above.
-    let content_view: *mut AnyObject = unsafe { msg_send![state.native_view.as_ptr(), superview] };
     let gpui_frame = [
         gpui_frame.origin.x,
         gpui_frame.origin.y,
@@ -447,11 +459,7 @@ pub(super) fn plan_layout(state: &MacWindowState, scene: &Scene) -> Layout {
                     gpui_frame,
                 )
             });
-        // SAFETY: The container is retained, and drawing runs on the main thread.
-        let composited = unsafe { attached.container.superview() }.is_some_and(|superview| {
-            Retained::as_ptr(&superview).cast::<AnyObject>() != content_view
-        });
-        if attached.placement != placement || composited && placement.is_some() {
+        if attached.placement != placement || moved.contains(&attached.id) {
             placements.push((attached.id, placement));
         }
     }
@@ -868,6 +876,30 @@ fn hit_test_native_view(
     id.filter(|id| lock.native_views.shown(*id).is_some())
 }
 
+/// The view inside `root`, the composition's view, that a mouse event at
+/// `point`, in `root`'s superview, goes to: inside the container of a native
+/// view stacked in the composition, where GPUI routes the point to that view.
+pub(super) fn stacked_hit(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    root: &NSView,
+    point: NSPoint,
+) -> Option<Retained<NSView>> {
+    // SAFETY: `root` is live and in the window's content view, on the main thread.
+    let superview = unsafe { root.superview() }?;
+    let id = hit_test_native_view(window_state, superview.convertPoint_toView(point, None))?;
+    let container = window_state
+        .try_lock()?
+        .native_views
+        .container(id)
+        .cloned()?;
+    if !container.isDescendantOf(root) {
+        return None;
+    }
+    // SAFETY: The container is retained, on the main thread.
+    let parent = unsafe { container.superview() }?;
+    container.hitTest(parent.convertPoint_fromView(point, Some(&superview)))
+}
+
 /// Lets mouse events that GPUI routes to a native view fall through to it.
 extern "C" fn hit_test(this: &AnyObject, _: Sel, point: NSPoint) -> *mut AnyObject {
     // SAFETY: `this` is the live GPUI view, whose state outlives it.
@@ -880,21 +912,7 @@ extern "C" fn hit_test(this: &AnyObject, _: Sel, point: NSPoint) -> *mut AnyObje
         {
             let position_in_window: NSPoint =
                 msg_send![superview, convertPoint: point, toView: ptr::null::<AnyObject>()];
-            if let Some(id) = hit_test_native_view(&window_state, position_in_window) {
-                // A container the composition stacks isn't beneath this view,
-                // where AppKit looks next.
-                let container = window_state
-                    .try_lock()
-                    .and_then(|lock| lock.native_views.container(id).cloned());
-                if let Some(container) = container
-                    && let Some(parent) = container.superview()
-                    && Retained::as_ptr(&parent).cast::<AnyObject>() != superview
-                {
-                    let point: NSPoint =
-                        msg_send![&*parent, convertPoint: point, fromView: superview];
-                    let hit: *mut NSView = msg_send![&*container, hitTest: point];
-                    return hit.cast();
-                }
+            if hit_test_native_view(&window_state, position_in_window).is_some() {
                 return ptr::null_mut();
             }
         }

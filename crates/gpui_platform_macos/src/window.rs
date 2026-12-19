@@ -1578,6 +1578,7 @@ impl MacWindow {
         {
             this.materials = Some(materials::Materials::new(
                 gpui_view,
+                Rc::downgrade(&self.0),
                 self.frame_requester(this),
                 mtm,
             ));
@@ -2396,7 +2397,7 @@ impl PlatformWindow for MacWindow {
             self.draw_materials(&mut this, scene);
         }
         // After drawing, which decides where each view's container is.
-        let native_view_layout = native_views::plan_layout(&this, scene);
+        let native_view_layout = native_views::plan_layout(&mut this, scene);
         let pending_show = this
             .pending_show
             .take()

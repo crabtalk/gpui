@@ -122,6 +122,7 @@ pathfinder_geometry = "0.5"
 perf-event = { package = "perf-event2", version = "0.7.4" }
 pollster = "1.0.3"
 postage = { version = "0.5", default-features = false }
+proc-macro-crate = "3.5"
 proc-macro2 = "1.0.93"
 profiling = "1"
 proptest = { version = "1.12.0", features = ["attr-macro"] }
