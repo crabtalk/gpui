@@ -74,6 +74,7 @@ use std::{
     },
     time::Duration,
 };
+use uuid::Uuid;
 
 mod materials;
 mod native_views;
@@ -1147,14 +1148,19 @@ impl MacWindow {
                 screen: target_screen.as_deref()
             ];
             assert!(!native_window.is_null());
+            let promised: *mut NSArray<NSString> =
+                msg_send![class!(NSFilePromiseReceiver), readableDraggedTypes];
+            let promised = promised.as_ref().map(NSArray::to_vec).unwrap_or_default();
             #[expect(
                 deprecated,
                 reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
             )]
+            let types: Vec<&NSString> = std::iter::once(NSFilenamesPboardType)
+                .chain(promised.iter().map(|kind| &**kind))
+                .collect();
             let () = msg_send![
                 native_window,
-                registerForDraggedTypes:
-                    &*NSArray::from_slice(&[NSFilenamesPboardType])
+                registerForDraggedTypes: &*NSArray::from_slice(&types)
             ];
             let () = msg_send![
                 native_window,
@@ -4239,7 +4245,10 @@ extern "C" fn dragging_entered(
     let is_source_window = is_drag_from_this_window(this, dragging_info);
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
-    let paths = external_paths_from_event(dragging_info);
+    // A promise has no files until it is dropped: it enters with none, and
+    // `perform_drag_operation` drops the files once they are written.
+    let paths = external_paths_from_event(dragging_info)
+        .or_else(|| (!file_promises(dragging_info).is_empty()).then(ExternalPaths::default));
     if let Some(event) = paths.map(|paths| FileDropEvent::Entered { position, paths })
         && send_file_drop_event(window_state, event)
     {
@@ -4282,7 +4291,99 @@ extern "C" fn perform_drag_operation(
 ) -> Bool {
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
+    if external_paths_from_event(dragging_info).is_none() {
+        let promises = file_promises(dragging_info);
+        if !promises.is_empty() {
+            return receive_file_promises(&promises, &window_state, position).to_objc();
+        }
+    }
     send_file_drop_event(window_state, FileDropEvent::Submit { position }).to_objc()
+}
+
+/// The file promises a drag carries, for files their source has yet to write.
+fn file_promises(dragging_info: *mut AnyObject) -> Vec<Retained<AnyObject>> {
+    let pasteboard: *mut AnyObject = unsafe { msg_send![dragging_info, draggingPasteboard] };
+    if pasteboard.is_null() {
+        return Vec::new();
+    }
+    let classes = NSArray::from_slice(&[class!(NSFilePromiseReceiver)]);
+    let receivers: *mut NSArray<AnyObject> = unsafe {
+        msg_send![pasteboard, readObjectsForClasses: &*classes, options: ptr::null::<AnyObject>()]
+    };
+    unsafe { receivers.as_ref() }
+        .map(NSArray::to_vec)
+        .unwrap_or_default()
+}
+
+/// Have `promises` write their files into a new temporary directory, and drop
+/// them at `position` once the last has arrived. A promise that fails is left
+/// out; when every one fails nothing is dropped.
+fn receive_file_promises(
+    promises: &[Retained<AnyObject>],
+    window_state: &Rc<Mutex<MacWindowState>>,
+    position: Point<Pixels>,
+) -> bool {
+    let destination = std::env::temp_dir()
+        .join("gpui-file-promises")
+        .join(Uuid::new_v4().to_string());
+    if let Err(error) = std::fs::create_dir_all(&destination) {
+        log::error!("could not make a directory for promised files: {error}");
+        return false;
+    }
+    let expected: usize = promises
+        .iter()
+        .map(|promise| {
+            let kinds: *mut NSArray<AnyObject> = unsafe { msg_send![&**promise, fileTypes] };
+            unsafe { kinds.as_ref() }.map_or(0, |kinds| kinds.count())
+        })
+        .sum();
+    if expected == 0 {
+        return false;
+    }
+    let received = Rc::new(Cell::new(0usize));
+    let paths = Rc::new(Mutex::new(SmallVec::<[PathBuf; 2]>::new()));
+    let window_state = Rc::downgrade(window_state);
+    let reader = RcBlock::new(move |url: *mut NSURL, error: *mut AnyObject| {
+        match unsafe { url.as_ref() }.and_then(|url| url.path()) {
+            Some(path) if error.is_null() => paths.lock().push(PathBuf::from(path.to_string())),
+            _ => log::error!("a promised file was not written"),
+        }
+        received.set(received.get() + 1);
+        if received.get() < expected {
+            return;
+        }
+        let paths = ExternalPaths(mem::take(&mut *paths.lock()));
+        let Some(window_state) = window_state.upgrade() else {
+            return;
+        };
+        if paths.paths().is_empty() {
+            return;
+        }
+        send_file_drop_event(
+            window_state.clone(),
+            FileDropEvent::Entered { position, paths },
+        );
+        send_file_drop_event(window_state.clone(), FileDropEvent::Submit { position });
+        send_file_drop_event(window_state, FileDropEvent::Exited);
+    });
+    let url = NSURL::fileURLWithPath_isDirectory(
+        &NSString::from_str(&destination.to_string_lossy()),
+        true,
+    );
+    let options: *mut AnyObject = unsafe { msg_send![class!(NSDictionary), dictionary] };
+    let queue: *mut AnyObject = unsafe { msg_send![class!(NSOperationQueue), mainQueue] };
+    for promise in promises {
+        let () = unsafe {
+            msg_send![
+                &**promise,
+                receivePromisedFilesAtDestination: &*url,
+                options: options,
+                operationQueue: queue,
+                reader: &*reader
+            ]
+        };
+    }
+    true
 }
 
 fn external_paths_from_event(dragging_info: *mut AnyObject) -> Option<ExternalPaths> {
