@@ -487,13 +487,18 @@ impl Scene {
         splits.sort_by_key(|(order, _)| *order);
         let mut nodes = Vec::new();
         for (order, node) in splits {
-            self.push_gpu(&mut nodes, start..order, scope.is_none());
-            start = match &node {
+            // A native view shares its order with what is under it and with
+            // what does not overlap it, all of which is drawn beneath it.
+            let (below, next) = match &node {
                 CompositionNode::Material { material, .. } => {
-                    self.native_materials[*material].end_order + 1
+                    (order, self.native_materials[*material].end_order + 1)
                 }
-                CompositionNode::Gpu { .. } | CompositionNode::NativeView { .. } => order + 1,
+                CompositionNode::Gpu { .. } | CompositionNode::NativeView { .. } => {
+                    (order + 1, order + 1)
+                }
             };
+            self.push_gpu(&mut nodes, start..below.max(start), scope.is_none());
+            start = start.max(next);
             nodes.push(node);
         }
         self.push_gpu(&mut nodes, start..end, scope.is_none());

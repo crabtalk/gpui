@@ -184,6 +184,7 @@ fn native_views_after_a_material_stack_where_they_were_painted() {
     let [
         below,
         CompositionNode::Material { children, .. },
+        _,
         CompositionNode::NativeView { native_view: 2 },
         above,
     ] = composition.nodes.as_slice()
@@ -194,11 +195,45 @@ fn native_views_after_a_material_stack_where_they_were_painted() {
     assert!(gpu_orders(below).contains(&before));
     assert!(gpu_orders(above).contains(&scene.quads[2].order));
     assert!(!gpu_orders(above).contains(&after));
-    let [CompositionNode::NativeView { native_view: 1 }, held] = children.nodes.as_slice() else {
+    let [_, CompositionNode::NativeView { native_view: 1 }, held] = children.nodes.as_slice()
+    else {
         panic!("unexpected children {children:?}");
     };
     assert!(gpu_orders(held).contains(&scene.quads[1].order));
     assert!(!gpu_orders(held).contains(&inside));
+}
+
+#[test]
+fn what_shares_a_stacked_native_views_order_is_drawn_beneath_it() {
+    let mut scene = Scene::default();
+    scene.begin_native_material(material(rect(0., 50.)));
+    scene.insert_primitive(quad(rect(10., 10.)));
+    scene.end_native_material();
+    scene.insert_primitive(quad(rect(0., 100.)));
+    scene.insert_primitive(native_view(0, rect(0., 100.)));
+    // Elsewhere, painted after it.
+    scene.insert_primitive(quad(rect(500., 10.)));
+    scene.finish();
+    let view = scene.native_views[0].order;
+    let shared = scene
+        .quads
+        .iter()
+        .find(|quad| quad.bounds.origin.x == ScaledPixels(500.))
+        .unwrap()
+        .order;
+    assert_eq!(shared, view);
+
+    let composition = scene.composition();
+    let [
+        _,
+        CompositionNode::Material { .. },
+        beneath,
+        CompositionNode::NativeView { native_view: 0 },
+    ] = composition.nodes.as_slice()
+    else {
+        panic!("unexpected composition {composition:?}");
+    };
+    assert!(gpu_orders(beneath).contains(&shared));
 }
 
 #[test]

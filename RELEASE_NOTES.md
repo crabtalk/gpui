@@ -93,6 +93,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 - gpui_platform_macos: A native view painted after a material is stacked among the composited layers, so the window's drawing beneath it no longer covers it.
 - gpui_platform_macos: The pointer over a native view stacked among materials no longer overflows the stack: the composition's view answers AppKit's hit test for it, and the GPUI view's hit test returns only its own descendants again. 0.4.2 crashed this way.
+- gpui: What shares the draw order of a native view stacked among materials (what is under it, and what is painted elsewhere at the same depth, such as a toolbar's icons) is drawn beneath it. 0.4.2 and 0.4.3 drew none of it.
 - gpui: A mouse move without the left button held no longer starts a drag, and ends one whose release the window was never sent.
 - gpui: An svg sprite no longer samples past its atlas tile into the one packed next to it.
 - gpui: Once the pointer leaves the window, the last position it had no longer hit-tests as hovered.
