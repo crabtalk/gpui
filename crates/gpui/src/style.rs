@@ -681,10 +681,7 @@ impl Style {
                 }
                 .clamp_radii_for_quad_size(bounds.size);
 
-                Some(ContentMask {
-                    bounds,
-                    corner_radii,
-                })
+                Some(ContentMask::rounded(bounds, corner_radii))
             }
         }
     }

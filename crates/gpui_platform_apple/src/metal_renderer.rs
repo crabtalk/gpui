@@ -2352,6 +2352,28 @@ mod tests {
             assert_eq!(*alpha, 255);
         }
 
+        // The top half is scrolled out, and the bottom corners are still rounded.
+        let mut clipped = Scene::default();
+        clipped.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask::rounded(bounds, gpui::Corners::all(ScaledPixels(8.0))).clip(
+                &Bounds {
+                    origin: gpui::point(ScaledPixels(0.0), ScaledPixels(8.0)),
+                    size: bounds.size,
+                },
+            ),
+            image_buffer: scene.surfaces[0].image_buffer.clone(),
+        });
+        clipped.finish();
+        let clipped = renderer
+            .render_scene_to_image(&clipped, size(DevicePixels(16), DevicePixels(16)))
+            .unwrap();
+        assert!(clipped.get_pixel(8, 12).0[0].abs_diff(128) <= 2);
+        for (x, y) in [(8, 7), (0, 15), (15, 15)] {
+            assert_eq!(clipped.get_pixel(x, y).0[0], 0, "({x}, {y}) is drawn");
+        }
+
         let descriptor = MTLTextureDescriptor::new();
         unsafe {
             descriptor.setWidth(16);
@@ -2419,10 +2441,7 @@ mod tests {
             id: NativeViewId::for_test(1),
             hitbox_id: HitboxId::placeholder(),
             bounds,
-            content_mask: ContentMask {
-                bounds,
-                corner_radii: Corners::all(ScaledPixels(16.0)),
-            },
+            content_mask: ContentMask::rounded(bounds, Corners::all(ScaledPixels(16.0))),
             background: Hsla::transparent_black(),
         });
         scene.finish();

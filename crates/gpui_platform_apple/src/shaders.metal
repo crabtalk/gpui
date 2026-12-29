@@ -1544,7 +1544,7 @@ float mask_alpha(float2 point, ContentMask_ScaledPixels mask) {
   if (!has_rounded_corners(mask.corner_radii)) {
     return 1.0;
   }
-  return saturate(0.5 - quad_sdf(point, mask.bounds, mask.corner_radii));
+  return saturate(0.5 - quad_sdf(point, mask.rounded_bounds, mask.corner_radii));
 }
 
 bool has_border(Edges_ScaledPixels border_widths) {

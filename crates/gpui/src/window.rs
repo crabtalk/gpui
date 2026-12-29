@@ -60,7 +60,7 @@ use std::{
     hash::{Hash, Hasher},
     marker::PhantomData,
     mem,
-    ops::Range,
+    ops::{Add, Range, Sub},
     rc::Rc,
     sync::{
         Arc, Weak,
@@ -2941,23 +2941,130 @@ pub struct GlassEffect {
 }
 
 /// Indicates which region of the window is visible. Content falling outside of this mask will not be
-/// rendered. A mask is a rectangle with optional corner radii, so a child of a rounded box is clipped
-/// to its shape rather than to its bounding box.
+/// rendered. A mask is a rectangle and a rounded rectangle, and what both cover is visible, so a box
+/// cut by the edge of a scroller keeps the corners still in view.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct ContentMask<P: Clone + Debug + Default + PartialEq> {
-    /// The bounds
+    /// The rectangle content is clipped to. Lies within `rounded_bounds`.
     pub bounds: Bounds<P>,
-    /// The corners the mask is rounded at. All zero is a plain rectangle.
+    /// The rectangle `corner_radii` round. Equal to `bounds` when they are all zero.
+    pub rounded_bounds: Bounds<P>,
+    /// The radii of the corners of `rounded_bounds`. All zero is a plain rectangle.
     pub corner_radii: Corners<P>,
 }
 
 impl<P: Clone + Debug + Default + PartialEq> ContentMask<P> {
     /// A plain rectangular mask.
     pub fn new(bounds: Bounds<P>) -> Self {
+        Self::rounded(bounds, Corners::default())
+    }
+
+    /// A mask in the shape of a rounded rectangle.
+    pub fn rounded(bounds: Bounds<P>, corner_radii: Corners<P>) -> Self {
+        Self {
+            rounded_bounds: bounds.clone(),
+            bounds,
+            corner_radii,
+        }
+    }
+
+    /// Whether any corner is rounded.
+    pub fn is_rounded(&self) -> bool {
+        self.corner_radii != Corners::default()
+    }
+}
+
+impl<P> ContentMask<P>
+where
+    P: Copy + Debug + Default + PartialOrd + Add<Output = P> + Sub<Output = P> + Into<f32>,
+{
+    /// This mask cut to `bounds`, keeping the corners that still show.
+    pub fn clip(&self, bounds: &Bounds<P>) -> Self {
+        self.cut_to(self.bounds.intersect(bounds))
+    }
+
+    /// Intersect the content mask with the given content mask.
+    ///
+    /// A mask holds one rounded rectangle. Where corners of both masks show, the
+    /// rounded rectangle is the intersection of the two: it keeps each corner it
+    /// shares with either, at the larger radius where it shares it with both, and
+    /// is square at the others.
+    pub fn intersect(&self, other: &Self) -> Self {
+        let bounds = self.bounds.intersect(&other.bounds);
+        let (first, second) = (self.cut_to(bounds), other.cut_to(bounds));
+        if !second.is_rounded() {
+            return first;
+        }
+        if !first.is_rounded() {
+            return second;
+        }
+
+        let rounded_bounds = first.rounded_bounds.intersect(&second.rounded_bounds);
+        let corner = |at: fn(&Bounds<P>) -> Point<P>, radius: fn(&Corners<P>) -> P| {
+            let shared = |mask: &Self| {
+                if at(&mask.rounded_bounds) == at(&rounded_bounds) {
+                    radius(&mask.corner_radii)
+                } else {
+                    P::default()
+                }
+            };
+            let (first, second) = (shared(&first), shared(&second));
+            if first > second { first } else { second }
+        };
         Self {
             bounds,
-            corner_radii: Corners::default(),
+            rounded_bounds,
+            corner_radii: Corners {
+                top_left: corner(|bounds| bounds.origin, |radii| radii.top_left),
+                top_right: corner(Bounds::top_right, |radii| radii.top_right),
+                bottom_right: corner(Bounds::bottom_right, |radii| radii.bottom_right),
+                bottom_left: corner(Bounds::bottom_left, |radii| radii.bottom_left),
+            },
+        }
+        .cut_to(bounds)
+    }
+
+    /// Moves the mask by `offset`.
+    pub(crate) fn translate(&mut self, offset: Point<P>) {
+        self.bounds.origin = self.bounds.origin + offset;
+        self.rounded_bounds.origin = self.rounded_bounds.origin + offset;
+    }
+
+    /// This mask with `bounds`, which lie within its own, squaring the corners
+    /// that cut nothing off them. Renderers draw a square mask on a faster path.
+    fn cut_to(&self, bounds: Bounds<P>) -> Self {
+        if !self.is_rounded() {
+            return Self::new(bounds);
+        }
+        let shape = &self.rounded_bounds;
+        let left: f32 = (bounds.left() - shape.left()).into();
+        let top: f32 = (bounds.top() - shape.top()).into();
+        let right: f32 = (shape.right() - bounds.right()).into();
+        let bottom: f32 = (shape.bottom() - bounds.bottom()).into();
+        // `x` and `y` are how far the corner of `bounds` is inside the shape's.
+        let corner = |radius: P, x: f32, y: f32| {
+            let reach: f32 = radius.into();
+            let (x, y) = (reach - x, reach - y);
+            if x > 0. && y > 0. && x.hypot(y) > reach {
+                radius
+            } else {
+                P::default()
+            }
+        };
+        let corner_radii = Corners {
+            top_left: corner(self.corner_radii.top_left, left, top),
+            top_right: corner(self.corner_radii.top_right, right, top),
+            bottom_right: corner(self.corner_radii.bottom_right, right, bottom),
+            bottom_left: corner(self.corner_radii.bottom_left, left, bottom),
+        };
+        if corner_radii == Corners::default() {
+            return Self::new(bounds);
+        }
+        Self {
+            bounds,
+            rounded_bounds: *shape,
+            corner_radii,
         }
     }
 }
@@ -2967,49 +3074,8 @@ impl ContentMask<Pixels> {
     pub fn scale(&self, factor: f32) -> ContentMask<ScaledPixels> {
         ContentMask {
             bounds: self.bounds.scale(factor),
+            rounded_bounds: self.rounded_bounds.scale(factor),
             corner_radii: self.corner_radii.scale(factor),
-        }
-    }
-
-    /// Intersect the content mask with the given content mask.
-    ///
-    /// Two rounded rectangles don't intersect to a rounded rectangle, so only
-    /// the nested case, one mask wholly inside the other, keeps corners. The
-    /// inner mask supplies each corner, except where that corner sits on the
-    /// outer mask's own: there the larger radius of the two wins. A partial
-    /// overlap is the square intersection.
-    pub fn intersect(&self, other: &Self) -> Self {
-        let bounds = self.bounds.intersect(&other.bounds);
-        let corner_radii = if bounds == other.bounds {
-            other.corners_nested_in(self)
-        } else if bounds == self.bounds {
-            self.corners_nested_in(other)
-        } else {
-            Corners::default()
-        };
-        ContentMask {
-            bounds,
-            corner_radii,
-        }
-    }
-
-    /// This mask's corners inside `outer`, each taking the larger radius where
-    /// it coincides with `outer`'s corner.
-    fn corners_nested_in(&self, outer: &Self) -> Corners<Pixels> {
-        let (inner_bounds, outer_bounds) = (&self.bounds, &outer.bounds);
-        let (inner, outer) = (&self.corner_radii, &outer.corner_radii);
-        let corner = |shared: bool, inner: Pixels, outer: Pixels| {
-            if shared { inner.max(outer) } else { inner }
-        };
-        let left = inner_bounds.left() == outer_bounds.left();
-        let right = inner_bounds.right() == outer_bounds.right();
-        let top = inner_bounds.top() == outer_bounds.top();
-        let bottom = inner_bounds.bottom() == outer_bounds.bottom();
-        Corners {
-            top_left: corner(top && left, inner.top_left, outer.top_left),
-            top_right: corner(top && right, inner.top_right, outer.top_right),
-            bottom_right: corner(bottom && right, inner.bottom_right, outer.bottom_right),
-            bottom_left: corner(bottom && left, inner.bottom_left, outer.bottom_left),
         }
     }
 }
@@ -4159,7 +4225,7 @@ impl Window {
 
         let mut paint_span = |start, end| {
             self.next_frame.scene.insert_primitive(Underline {
-                content_mask: ContentMask::new(Bounds::from_corners(
+                content_mask: underline.content_mask.clip(&Bounds::from_corners(
                     point(start, bounds.top()),
                     point(end, bounds.bottom()),
                 )),
@@ -4246,6 +4312,7 @@ impl Window {
         let mask = self.content_mask();
         ContentMask {
             bounds: self.cover_bounds(mask.bounds),
+            rounded_bounds: self.cover_bounds(mask.rounded_bounds),
             corner_radii: mask.corner_radii.scale(self.scale_factor()),
         }
     }
@@ -5019,8 +5086,8 @@ impl Window {
     ) -> bool {
         let delta = (next_bounds.origin - previous_bounds.origin).scale(self.scale_factor());
         previous_bounds.size == next_bounds.size
-            && previous.corner_radii == Corners::default()
-            && next.corner_radii == Corners::default()
+            && !previous.clip(&previous_bounds).is_rounded()
+            && !next.clip(&next_bounds).is_rounded()
             && previous.bounds.intersect(&previous_bounds) == previous_bounds
             && next.bounds.intersect(&next_bounds) == next_bounds
             && delta.x.0.fract() == 0.
@@ -5978,7 +6045,7 @@ impl Window {
 
         if has_background {
             self.next_frame.scene.insert_primitive(Quad {
-                content_mask: ContentMask::new(quad.content_mask.bounds.intersect(&inner_bounds)),
+                content_mask: quad.content_mask.clip(&inner_bounds),
                 border_widths: Edges::default(),
                 corner_radii: Corners::default(),
                 ..quad
@@ -6010,7 +6077,7 @@ impl Window {
 
         for strip in strips {
             self.next_frame.scene.insert_primitive(Quad {
-                content_mask: ContentMask::new(quad.content_mask.bounds.intersect(&strip)),
+                content_mask: quad.content_mask.clip(&strip),
                 ..strip_quad
             });
         }
@@ -11910,6 +11977,69 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_split_primitives_keep_the_rounded_corners_of_their_mask(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let frame = Bounds::new(point(px(10.), px(10.)), size(px(80.), px(60.)));
+            let mask = ContentMask::rounded(frame, Corners::all(px(12.)));
+            window.next_frame.scene.clear();
+            window.with_content_mask(Some(mask), |window| {
+                window.paint_quad(crate::quad(
+                    frame,
+                    px(6.),
+                    crate::red(),
+                    px(1.),
+                    crate::blue(),
+                    crate::BorderStyle::Solid,
+                ));
+                let style = UnderlineStyle {
+                    thickness: px(1.),
+                    color: None,
+                    wavy: false,
+                };
+                let middle = ScaledPixels(40. * window.scale_factor());
+                window.paint_underline_with_exclusions(
+                    frame.origin,
+                    frame.size.width,
+                    &style,
+                    &[middle..middle + ScaledPixels(4.)],
+                );
+            });
+
+            let shape = window.cover_bounds(frame);
+            let scene = &window.next_frame.scene;
+            assert!(scene.quads.len() > 1, "the quad is split");
+            assert_eq!(scene.underlines.len(), 2);
+            let masks = scene
+                .quads
+                .iter()
+                .map(|quad| quad.content_mask)
+                .chain(scene.underlines.iter().map(|line| line.content_mask));
+            let masks = masks.collect::<Vec<_>>();
+            let corners: [fn(&Bounds<ScaledPixels>) -> Point<ScaledPixels>; 4] = [
+                |bounds| bounds.origin,
+                Bounds::top_right,
+                Bounds::bottom_right,
+                Bounds::bottom_left,
+            ];
+            for corner in corners {
+                let mut touching = masks
+                    .iter()
+                    .filter(|mask| {
+                        // The mask is snapped outward, and what it masks to the nearest pixel.
+                        let distance = corner(&mask.bounds) - corner(&shape);
+                        distance.x.0.abs() <= 1. && distance.y.0.abs() <= 1.
+                    })
+                    .peekable();
+                assert!(touching.peek().is_some(), "nothing is drawn at a corner");
+                for mask in touching {
+                    assert!(mask.is_rounded(), "{mask:?}");
+                    assert_eq!(mask.rounded_bounds, shape);
                 }
             }
         });

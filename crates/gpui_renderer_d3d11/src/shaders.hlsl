@@ -35,6 +35,7 @@ struct Corners {
 
 struct ContentMask {
     Bounds bounds;
+    Bounds rounded_bounds;
     Corners corner_radii;
 };
 
@@ -511,7 +512,7 @@ float mask_alpha(float2 pt, ContentMask mask) {
     if (!has_rounded_corners(mask.corner_radii)) {
         return 1.0;
     }
-    return saturate(0.5 - quad_sdf(pt, mask.bounds, mask.corner_radii));
+    return saturate(0.5 - quad_sdf(pt, mask.rounded_bounds, mask.corner_radii));
 }
 
 bool has_border(Edges border_widths) {

@@ -621,7 +621,7 @@ impl Scene {
                         .iter()
                         .map(|&(index, mut quad)| {
                             quad.bounds.origin += offset;
-                            quad.content_mask.bounds.origin += offset;
+                            quad.content_mask.translate(offset);
                             (scene_start + index - range.start, quad)
                         }),
                 );
@@ -1027,7 +1027,7 @@ impl Primitive {
             }
         };
         bounds.origin += offset;
-        content_mask.bounds.origin += offset;
+        content_mask.translate(offset);
     }
 
     pub(crate) fn kind(&self) -> PrimitiveKind {
@@ -1858,6 +1858,7 @@ impl MaterialBoundary {
     };
     const MASK: ContentMask<ScaledPixels> = ContentMask {
         bounds: Self::BOUNDS,
+        rounded_bounds: Self::BOUNDS,
         corner_radii: Corners {
             top_left: ScaledPixels(0.),
             top_right: ScaledPixels(0.),

@@ -3253,6 +3253,12 @@ impl From<ScaledPixels> for u32 {
     }
 }
 
+impl From<ScaledPixels> for f32 {
+    fn from(scaled_pixels: ScaledPixels) -> Self {
+        scaled_pixels.0
+    }
+}
+
 impl From<f32> for ScaledPixels {
     fn from(pixels: f32) -> Self {
         Self(pixels)

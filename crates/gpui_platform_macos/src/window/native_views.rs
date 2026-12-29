@@ -132,7 +132,8 @@ impl Placement {
         scale_factor: f64,
         gpui_frame: [f64; 4],
     ) -> Option<Self> {
-        let visible = bounds.intersect(&content_mask.bounds);
+        let content_mask = content_mask.clip(&bounds);
+        let visible = content_mask.bounds;
         if visible.is_empty() {
             return None;
         }
@@ -150,15 +151,10 @@ impl Placement {
         };
         let container = to_frame(visible);
         let [x, y, width, height] = to_frame(bounds);
-        let corners = content_mask.corner_radii;
-        let has_corners = corners.top_left > ScaledPixels(0.)
-            || corners.top_right > ScaledPixels(0.)
-            || corners.bottom_right > ScaledPixels(0.)
-            || corners.bottom_left > ScaledPixels(0.);
         Some(Self {
             container,
             view: [x - container[0], y - container[1], width, height],
-            mask: has_corners.then_some(RoundedMask {
+            mask: content_mask.is_rounded().then_some(RoundedMask {
                 content_mask,
                 visible,
                 scale_factor: scale_factor as f32,
@@ -1643,10 +1639,7 @@ mod tests {
             })
         );
 
-        let rounded_mask = ContentMask {
-            bounds,
-            corner_radii: gpui::Corners::all(ScaledPixels(18.)),
-        };
+        let rounded_mask = ContentMask::rounded(bounds, gpui::Corners::all(ScaledPixels(18.)));
         let rounded = Placement::new(bounds, rounded_mask, 2., gpui_frame);
         assert_eq!(
             rounded,
@@ -1660,6 +1653,23 @@ mod tests {
                 }),
             })
         );
+
+        // Scrolled partly out, the view is still clipped to the whole shape.
+        let scrolled_mask = rounded_mask.clip(&scaled(0., 100., 800., 500.));
+        let scrolled = Placement::new(bounds, scrolled_mask, 2., gpui_frame);
+        assert_eq!(
+            scrolled,
+            Some(Placement {
+                container: [50., 90., 100., 170.],
+                view: [0., 0., 100., 200.],
+                mask: Some(RoundedMask {
+                    content_mask: scrolled_mask,
+                    visible: scaled(100., 100., 200., 340.),
+                    scale_factor: 2.,
+                }),
+            })
+        );
+        assert_eq!(scrolled_mask.rounded_bounds, bounds);
 
         let hidden = Placement::new(
             bounds,

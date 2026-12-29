@@ -5,9 +5,13 @@
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    BorderStyle, Bounds, ColorSpace, ContentMask, Corners, DevicePixels, Edges, Hsla,
-    PlatformHeadlessRenderer, Point, Quad, Scene, Size, linear_color_stop, linear_gradient,
+    AtlasKey, AtlasTile, BorderStyle, Bounds, ColorSpace, ContentMask, Corners, DevicePixels,
+    Edges, Hsla, ImageId, MonochromeSprite, PaintedPath, PathBuilder, PlatformHeadlessRenderer,
+    Point, PolychromeSprite, Primitive, Quad, RenderImageParams, RenderSvgParams, ScaledPixels,
+    Scene, Shadow, Size, SpriteAnimationId, TransformationMatrix, Underline, linear_color_stop,
+    linear_gradient, point, px, size,
 };
+use std::borrow::Cow;
 
 /// Channels may differ by this much from the expected value, so the assertions hold across
 /// drivers and gradient dithering without pinning exact rasterizer output.
@@ -105,10 +109,7 @@ fn a_rounded_content_mask_clips_an_opaque_quad_to_its_corners() -> Result<()> {
         order: 0,
         border_style: BorderStyle::Solid,
         bounds,
-        content_mask: ContentMask {
-            bounds,
-            corner_radii: Corners::all((size_px as f32 / 2.).into()),
-        },
+        content_mask: ContentMask::rounded(bounds, Corners::all((size_px as f32 / 2.).into())),
         background: gpui::red().into(),
         border_color: gpui::red(),
         corner_radii: Corners::default(),
@@ -199,6 +200,195 @@ fn a_drop_shadow_painted_outside_leaves_its_element_clear() -> Result<()> {
         0,
         "the shadow covers its element"
     );
+    Ok(())
+}
+
+/// A solid sprite the size of [`FRAME`].
+fn solid_tile(renderer: &dyn PlatformHeadlessRenderer, key: AtlasKey) -> Result<AtlasTile> {
+    let bytes_per_pixel = if matches!(key, AtlasKey::Svg(_)) {
+        1
+    } else {
+        4
+    };
+    renderer
+        .sprite_atlas()
+        .get_or_insert_with(key, &mut || {
+            Ok(Some((
+                size(DevicePixels(FRAME), DevicePixels(FRAME)),
+                Cow::Owned(vec![255; (FRAME * FRAME * bytes_per_pixel) as usize]),
+            )))
+        })?
+        .context("the atlas has no room")
+}
+
+/// The side of the rounded frame primitives are clipped to.
+const FRAME: i32 = 40;
+
+/// The primitive to test after `previous`, filling [`FRAME`] with red or white. Every kind has
+/// an arm, so a new one is tested here or names where its clipping is.
+fn next_filled_primitive(
+    previous: Option<&Primitive>,
+    content_mask: ContentMask<ScaledPixels>,
+    renderer: &dyn PlatformHeadlessRenderer,
+) -> Result<Option<Primitive>> {
+    let bounds = rect(0., 0., FRAME as f32, FRAME as f32);
+    let quad = Quad {
+        content_mask,
+        ..solid_quad(bounds, gpui::red())
+    };
+    Ok(Some(match previous {
+        None => quad.into(),
+        // A square quad is drawn by another path of the shader than a bordered one.
+        Some(Primitive::Quad(previous)) if previous.border_widths == Edges::default() => Quad {
+            border_widths: Edges::all(2f32.into()),
+            ..quad
+        }
+        .into(),
+        Some(Primitive::Quad(_)) => Shadow {
+            order: 0,
+            blur_radius: 0f32.into(),
+            bounds,
+            corner_radii: Corners::default(),
+            content_mask,
+            color: gpui::red(),
+            shape_bounds: bounds,
+            shape_corner_radii: Corners::default(),
+            element_bounds: Bounds::default(),
+            element_corner_radii: Corners::default(),
+            inset: false.into(),
+            pad: 0,
+        }
+        .into(),
+        Some(Primitive::Shadow(_)) => Underline {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask,
+            color: gpui::red(),
+            thickness: (FRAME as f32).into(),
+            wavy: false.into(),
+        }
+        .into(),
+        Some(Primitive::Underline(_)) => {
+            let side = px(FRAME as f32);
+            let mut path = PathBuilder::fill();
+            path.move_to(point(px(0.), px(0.)));
+            path.line_to(point(side, px(0.)));
+            path.line_to(point(side, side));
+            path.line_to(point(px(0.), side));
+            path.close();
+            let unscaled = |bounds: Bounds<ScaledPixels>| bounds.map(|value| px(value.into()));
+            let content_mask = ContentMask {
+                bounds: unscaled(content_mask.bounds),
+                rounded_bounds: unscaled(content_mask.rounded_bounds),
+                corner_radii: content_mask.corner_radii.map(|value| px((*value).into())),
+            };
+            PaintedPath::new(path.build()?, 1., content_mask, gpui::red().into()).into()
+        }
+        Some(Primitive::Path(_)) => MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            tile: solid_tile(
+                renderer,
+                AtlasKey::Svg(RenderSvgParams {
+                    path: "solid".into(),
+                    size: size(DevicePixels(FRAME), DevicePixels(FRAME)),
+                }),
+            )?,
+            bounds,
+            content_mask,
+            color: gpui::red(),
+            transformation: TransformationMatrix::unit(),
+        }
+        .into(),
+        Some(Primitive::MonochromeSprite(_)) => PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile: solid_tile(
+                renderer,
+                AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(0),
+                    frame_index: 0,
+                }),
+            )?,
+            grayscale: false.into(),
+            opacity: 1.,
+            bounds,
+            content_mask,
+            corner_radii: Corners::default(),
+        }
+        .into(),
+        // Only the Metal renderer draws glass.
+        Some(Primitive::PolychromeSprite(_)) if cfg!(target_os = "macos") => gpui::BackdropBlur {
+            order: 0,
+            blur_radius: 0f32.into(),
+            bounds,
+            content_mask,
+            corner_radii: Corners::default(),
+            lens: 0f32.into(),
+            reach: 0f32.into(),
+            magnify: 0.,
+            dispersion: 0.,
+            gain: 0.,
+            saturation: 1.,
+            tint: gpui::red(),
+            edge: 0.,
+            edge_width: 0f32.into(),
+            edge_aa: 0f32.into(),
+            opacity: 1.,
+            stands_in: false.into(),
+            pad: 0,
+        }
+        .into(),
+        // The Metal renderer's own tests clip surfaces and native views, which no other draws.
+        // TODO: Subpixel sprites, which need a device with dual-source blending.
+        Some(
+            Primitive::PolychromeSprite(_)
+            | Primitive::BackdropBlur(_)
+            | Primitive::SubpixelSprite(_)
+            | Primitive::Surface(_)
+            | Primitive::NativeView(_)
+            | Primitive::MaterialBoundary(_),
+        ) => return Ok(None),
+    }))
+}
+
+#[test]
+fn every_primitive_is_clipped_to_a_rounded_mask_whole_and_partly_scrolled_out() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let side = FRAME as f32;
+    let frame = ContentMask::rounded(rect(0., 0., side, side), Corners::all(16f32.into()));
+    // The second cut runs through the curve of the top corners.
+    for (cut, content_mask) in [
+        (0, frame),
+        (4, frame.clip(&rect(0., 4., side, side))),
+        (20, frame.clip(&rect(0., 20., side, side))),
+    ] {
+        let mut previous = None;
+        while let Some(primitive) =
+            next_filled_primitive(previous.as_ref(), content_mask, renderer.as_ref())?
+        {
+            let mut scene = Scene::default();
+            scene.insert_primitive(primitive.clone());
+            scene.finish();
+            let image = renderer
+                .render_scene_to_image(&scene, size(DevicePixels(FRAME), DevicePixels(FRAME)))?;
+            let drawn = |x: u32, y: u32| image.get_pixel(x, y).0[0];
+            let case = format!("cut at {cut}: {:?}", std::mem::discriminant(&primitive));
+            assert!(drawn(20, 30) > 250, "the inside is missing, {case}");
+            assert!(drawn(1, 21) > 250, "the side is missing, {case}");
+            assert_eq!(drawn(1, 38), 0, "the bottom left is square, {case}");
+            assert_eq!(drawn(38, 38), 0, "the bottom right is square, {case}");
+            if cut < 16 {
+                assert_eq!(drawn(1, cut + 1), 0, "the top left is square, {case}");
+                assert_eq!(drawn(38, cut + 1), 0, "the top right is square, {case}");
+            }
+            if cut > 0 {
+                assert_eq!(drawn(20, cut - 1), 0, "the cut is not clipped, {case}");
+            }
+            previous = Some(primitive);
+        }
+    }
     Ok(())
 }
 

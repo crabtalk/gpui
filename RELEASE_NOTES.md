@@ -42,7 +42,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: `CompositionNode` has a `NativeView` variant, a native view painted after the first material, which a platform stacks at that place in the plan.
 - gpui: `Primitive` has a `MaterialBoundary` variant, where a material starts or ends, which renderers don't draw.
 - gpui: `Shadow` has `element_bounds` and `element_corner_radii`, the shape a drop shadow cuts out of itself; leave them empty to cut nothing out. Renderers outside this repository read eight more words in each shadow. `Primitive` and `PrimitiveBatch` have a `BackdropBlur` variant, which a renderer without glass ignores.
-- gpui: `ContentMask` has `corner_radii`, and an element with `overflow` hidden clips its children to its rounded shape, inset by its border. Build a rectangular mask with `ContentMask::new`. Every primitive's GPU layout carries the corners, so renderers outside this repository read four more words after each content mask.
+- gpui: `ContentMask` has `corner_radii` and `rounded_bounds`, the rectangle they round, and an element with `overflow` hidden clips its children to its rounded shape, inset by its border. Build a rectangular mask with `ContentMask::new` and a rounded one with `ContentMask::rounded`, and cut one with `ContentMask::clip`. Every primitive's GPU layout carries both, so renderers outside this repository read eight more words after each content mask's bounds.
 - gpui: A scroll event only scrolls the axes an element sets to `Overflow::Scroll`, and is no longer remapped onto the other axis. `restrict_scroll_to_axis` is removed: its behavior, locking a pixel-based gesture to its dominant axis, applies everywhere.
 - gpui: `KeyDownEvent` and `KeyUpEvent` have a `layout` field. Code that builds them sets `layout: None`.
 - gpui_platform: Rename the platform backend and renderer crates: `gpui_macos`, `gpui_windows`, `gpui_linux`, `gpui_ios`, `gpui_web` and `gpui_apple` are now `gpui_platform_macos`, `gpui_platform_windows`, `gpui_platform_linux`, `gpui_platform_ios`, `gpui_platform_web` and `gpui_platform_apple`; `gpui_wgpu` and `gpui_d3d11` are now `gpui_renderer_wgpu` and `gpui_renderer_d3d11`; and `scheduler` is now `gpui_scheduler`. Update dependencies and `use` paths that name these crates directly. ([#284](https://github.com/zed-industries/gpui/pull/284))
@@ -91,6 +91,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui: Content in a rounded, clipped element keeps to its corners when a scroller cuts the element, and when the content has a border or rounded corners of its own.
 - gpui_platform_macos: A native view inside a rounded, clipped element is clipped to its rounded corners rather than to their bounds.
 - gpui_platform_macos: A native view painted after a material is stacked among the composited layers, so the window's drawing beneath it no longer covers it.
 - gpui_platform_macos: The pointer over a native view stacked among materials no longer overflows the stack: the composition's view answers AppKit's hit test for it, and the GPUI view's hit test returns only its own descendants again. 0.4.2 crashed this way.

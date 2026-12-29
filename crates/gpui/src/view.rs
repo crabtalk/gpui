@@ -369,7 +369,7 @@ impl ViewElementState {
         self.paint_range.start.rebase(previous, next);
         self.paint_range.end.rebase(previous, next);
         self.cache_key.bounds.origin += offset;
-        self.cache_key.content_mask.bounds.origin += offset;
+        self.cache_key.content_mask.translate(offset);
         self.translation = Point::default();
     }
 }
