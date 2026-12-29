@@ -1008,6 +1008,7 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
 
 struct NativeViewVertexOutput {
   float4 position [[position]];
+  uint native_view_id [[flat]];
 };
 
 vertex NativeViewVertexOutput native_view_vertex(
@@ -1020,12 +1021,18 @@ vertex NativeViewVertexOutput native_view_vertex(
   ClippedVertex clipped = clip_to_mask(unit_vertex, native_view.bounds,
                                        native_view.content_mask.bounds);
   return NativeViewVertexOutput{
-      to_device_position_impl(clipped.position, viewport_size)};
+      to_device_position_impl(clipped.position, viewport_size),
+      native_view_id};
 }
 
-// The pipeline does not blend, so this erases what was drawn beneath the view.
-fragment float4 native_view_fragment(NativeViewVertexOutput input [[stage_in]]) {
-  return float4(0.);
+// The pipeline uses destination-out blending, so alpha erases what was drawn
+// beneath the view while leaving pixels outside a rounded content mask intact.
+fragment float4 native_view_fragment(
+    NativeViewVertexOutput input [[stage_in]],
+    constant SurfaceBounds *native_views [[buffer(SurfaceInputIndex_Surfaces)]]) {
+  float alpha =
+      mask_alpha(input.position.xy, native_views[input.native_view_id].content_mask);
+  return float4(0., 0., 0., alpha);
 }
 
 float4 hsla_to_rgba(Hsla hsla) {

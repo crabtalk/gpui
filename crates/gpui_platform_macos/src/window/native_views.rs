@@ -19,8 +19,8 @@ use super::{
 };
 use crate::events::platform_input_from_native;
 use gpui::{
-    Bounds, KeyDownEvent, ModifiersChangedEvent, NativeViewId, Pixels, PlatformInput, Point, Rgba,
-    ScaledPixels, Scene, WindowBackgroundAppearance,
+    Bounds, ContentMask, KeyDownEvent, ModifiersChangedEvent, NativeViewId, Pixels, PlatformInput,
+    Point, Rgba, ScaledPixels, Scene, WindowBackgroundAppearance,
 };
 use objc2::{
     class, msg_send,
@@ -30,6 +30,7 @@ use objc2::{
 };
 use objc2_app_kit::{NSColor, NSEventType, NSView, NSWindowOrderingMode, NSWorkspace};
 use objc2_foundation::{NSComparisonResult, NSPoint, NSRect, NSSize};
+use objc2_quartz_core::{CAShapeLayer, CATransaction};
 use parking_lot::Mutex;
 use std::{
     any::Any,
@@ -110,6 +111,15 @@ struct Placement {
     container: [f64; 4],
     /// The whole view, in its container.
     view: [f64; 4],
+    /// Rounded content mask to clip the container's layer to.
+    mask: Option<RoundedMask>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RoundedMask {
+    content_mask: ContentMask<ScaledPixels>,
+    visible: Bounds<ScaledPixels>,
+    scale_factor: f32,
 }
 
 impl Placement {
@@ -118,11 +128,11 @@ impl Placement {
     /// Returns `None` if the clip leaves none of the view visible.
     fn new(
         bounds: Bounds<ScaledPixels>,
-        content_mask: Bounds<ScaledPixels>,
+        content_mask: ContentMask<ScaledPixels>,
         scale_factor: f64,
         gpui_frame: [f64; 4],
     ) -> Option<Self> {
-        let visible = bounds.intersect(&content_mask);
+        let visible = bounds.intersect(&content_mask.bounds);
         if visible.is_empty() {
             return None;
         }
@@ -140,9 +150,19 @@ impl Placement {
         };
         let container = to_frame(visible);
         let [x, y, width, height] = to_frame(bounds);
+        let corners = content_mask.corner_radii;
+        let has_corners = corners.top_left > ScaledPixels(0.)
+            || corners.top_right > ScaledPixels(0.)
+            || corners.bottom_right > ScaledPixels(0.)
+            || corners.bottom_left > ScaledPixels(0.);
         Some(Self {
             container,
             view: [x - container[0], y - container[1], width, height],
+            mask: has_corners.then_some(RoundedMask {
+                content_mask,
+                visible,
+                scale_factor: scale_factor as f32,
+            }),
         })
     }
 }
@@ -328,6 +348,7 @@ pub(super) unsafe fn attach(
     // back into the window as its view hierarchy changes.
     let container = unsafe {
         let container: Retained<NSView> = msg_send![container_class(), new];
+        container.setWantsLayer(true);
         let _: () = msg_send![&*container, setClipsToBounds: true];
         container.setHidden(true);
         container.addSubview(&view);
@@ -454,7 +475,7 @@ pub(super) fn plan_layout(state: &mut MacWindowState, scene: &Scene) -> Layout {
             .and_then(|native_view| {
                 Placement::new(
                     native_view.bounds,
-                    native_view.content_mask.bounds,
+                    native_view.content_mask,
                     scale_factor,
                     gpui_frame,
                 )
@@ -546,6 +567,29 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
                 };
                 container.setFrame(frame);
                 view.setFrame(to_rect(placement.view));
+                if let Some(layer) = container.layer() {
+                    CATransaction::begin();
+                    CATransaction::setDisableActions(true);
+                    match placement.mask {
+                        Some(mask) => {
+                            let shape = CAShapeLayer::new();
+                            shape.setPath(Some(
+                                &gpui_platform_apple::clip_path::rounded_unflipped(
+                                    mask.content_mask,
+                                    mask.visible,
+                                    mask.scale_factor,
+                                ),
+                            ));
+                            // SAFETY: `shape` is a new layer, not an ancestor of `layer`.
+                            unsafe { layer.setMask(Some(&shape)) };
+                        }
+                        None => {
+                            // SAFETY: clearing the layer's mask.
+                            unsafe { layer.setMask(None) };
+                        }
+                    }
+                    CATransaction::commit();
+                }
                 container.setHidden(false);
             }
             None => {
@@ -1567,27 +1611,62 @@ mod tests {
         let gpui_frame = [0., 10., 400., 300.];
         let bounds = scaled(100., 40., 200., 400.);
 
-        let unclipped = Placement::new(bounds, scaled(0., 0., 800., 600.), 2., gpui_frame);
+        let unclipped = Placement::new(
+            bounds,
+            ContentMask::new(scaled(0., 0., 800., 600.)),
+            2.,
+            gpui_frame,
+        );
         assert_eq!(
             unclipped,
             Some(Placement {
                 container: [50., 90., 100., 200.],
                 view: [0., 0., 100., 200.],
+                mask: None,
             })
         );
 
         // Clipping the top 60 and left 20 pixels shrinks the container, and the
         // view keeps its size and stays where it was in the window.
-        let clipped = Placement::new(bounds, scaled(120., 100., 800., 600.), 2., gpui_frame);
+        let clipped = Placement::new(
+            bounds,
+            ContentMask::new(scaled(120., 100., 800., 600.)),
+            2.,
+            gpui_frame,
+        );
         assert_eq!(
             clipped,
             Some(Placement {
                 container: [60., 90., 90., 170.],
                 view: [-10., 0., 100., 200.],
+                mask: None,
             })
         );
 
-        let hidden = Placement::new(bounds, scaled(0., 500., 800., 100.), 2., gpui_frame);
+        let rounded_mask = ContentMask {
+            bounds,
+            corner_radii: gpui::Corners::all(ScaledPixels(18.)),
+        };
+        let rounded = Placement::new(bounds, rounded_mask, 2., gpui_frame);
+        assert_eq!(
+            rounded,
+            Some(Placement {
+                container: [50., 90., 100., 200.],
+                view: [0., 0., 100., 200.],
+                mask: Some(RoundedMask {
+                    content_mask: rounded_mask,
+                    visible: bounds,
+                    scale_factor: 2.,
+                }),
+            })
+        );
+
+        let hidden = Placement::new(
+            bounds,
+            ContentMask::new(scaled(0., 500., 800., 100.)),
+            2.,
+            gpui_frame,
+        );
         assert_eq!(hidden, None);
     }
 

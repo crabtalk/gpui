@@ -313,7 +313,7 @@ impl MetalRenderer {
             "path_tile_vertex",
             "path_tile_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            BlendMode::Over,
         )?;
         let shadows_pipeline_state = build_pipeline_state(
             &device,
@@ -322,7 +322,7 @@ impl MetalRenderer {
             "shadow_vertex",
             "shadow_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            BlendMode::Over,
         )?;
         let quads_pipeline_state = build_pipeline_state(
             &device,
@@ -331,7 +331,7 @@ impl MetalRenderer {
             "quad_vertex",
             "quad_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            BlendMode::Over,
         )?;
         let opaque_quads_pipeline_state = build_pipeline_state(
             &device,
@@ -340,7 +340,7 @@ impl MetalRenderer {
             "opaque_quad_vertex",
             "opaque_quad_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            false,
+            BlendMode::None,
         )?;
         // The pass replaces its region and mixes against the backdrop itself.
         let backdrop_pipeline_state = build_pipeline_state(
@@ -350,7 +350,7 @@ impl MetalRenderer {
             "backdrop_blur_vertex",
             "backdrop_blur_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            false,
+            BlendMode::None,
         )?;
         let underlines_pipeline_state = build_pipeline_state(
             &device,
@@ -359,7 +359,7 @@ impl MetalRenderer {
             "underline_vertex",
             "underline_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            BlendMode::Over,
         )?;
         let monochrome_sprites_pipeline_state = build_pipeline_state(
             &device,
@@ -368,7 +368,7 @@ impl MetalRenderer {
             "monochrome_sprite_vertex",
             "monochrome_sprite_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            BlendMode::Over,
         )?;
         let polychrome_sprites_pipeline_state = build_pipeline_state(
             &device,
@@ -377,7 +377,7 @@ impl MetalRenderer {
             "polychrome_sprite_vertex",
             "polychrome_sprite_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            BlendMode::Over,
         )?;
         let surfaces_pipeline_state = build_pipeline_state(
             &device,
@@ -386,9 +386,10 @@ impl MetalRenderer {
             "surface_vertex",
             "surface_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            BlendMode::Over,
         )?;
-        // Blending is off so that the transparent output replaces what was drawn beneath it.
+        // Destination-out blending erases where the content mask is opaque and
+        // preserves GPUI content outside rounded corners.
         let native_views_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -396,7 +397,7 @@ impl MetalRenderer {
             "native_view_vertex",
             "native_view_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            false,
+            BlendMode::Erase,
         )?;
 
         let depth_write_state = build_depth_stencil_state(&device, true)?;
@@ -1268,6 +1269,11 @@ impl MetalRenderer {
                 instance_bindings.native_views.offset,
                 SurfaceInputIndex::Surfaces as usize,
             );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.native_views.buffer),
+                instance_bindings.native_views.offset,
+                SurfaceInputIndex::Surfaces as usize,
+            );
             command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 MTLPrimitiveType::TriangleStrip,
                 0,
@@ -1741,6 +1747,13 @@ fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<Rgb
     RgbaImage::from_raw(width, height, pixels).context("creating RGBA image from pixel data")
 }
 
+#[derive(Clone, Copy)]
+enum BlendMode {
+    None,
+    Over,
+    Erase,
+}
+
 fn build_pipeline_state(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
@@ -1748,7 +1761,7 @@ fn build_pipeline_state(
     vertex_fn_name: &str,
     fragment_fn_name: &str,
     pixel_format: MTLPixelFormat,
-    blending: bool,
+    blend: BlendMode,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
     let vertex_fn = library
         .newFunctionWithName(&NSString::from_str(vertex_fn_name))
@@ -1764,11 +1777,19 @@ fn build_pipeline_state(
     // SAFETY: Index zero is within the pipeline's color attachment array.
     let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
     color_attachment.setPixelFormat(pixel_format);
-    color_attachment.setBlendingEnabled(blending);
+    color_attachment.setBlendingEnabled(!matches!(blend, BlendMode::None));
     color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
     color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
-    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+    match blend {
+        BlendMode::None | BlendMode::Over => {
+            color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+            color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+        }
+        BlendMode::Erase => {
+            color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::Zero);
+            color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::Zero);
+        }
+    }
     color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
@@ -2369,5 +2390,57 @@ mod tests {
         command_buffer.waitUntilCompleted();
         assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
         assert_eq!(read_texture_to_image(&target_texture).unwrap(), image);
+    }
+
+    #[test]
+    fn native_view_opening_clips_to_rounded_content_mask() -> Result<()> {
+        use gpui::{
+            BorderStyle, Corners, Edges, HitboxId, Hsla, NativeViewId, PaintNativeView,
+            PlatformHeadlessRenderer as _, Quad, red,
+        };
+
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(64.0), ScaledPixels(64.0)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(Quad {
+            order: 0,
+            border_style: BorderStyle::default(),
+            bounds,
+            content_mask: ContentMask::new(bounds),
+            background: red().into(),
+            border_color: Hsla::transparent_black(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        });
+        scene.insert_primitive(PaintNativeView {
+            order: 1,
+            id: NativeViewId::for_test(1),
+            hitbox_id: HitboxId::placeholder(),
+            bounds,
+            content_mask: ContentMask {
+                bounds,
+                corner_radii: Corners::all(ScaledPixels(16.0)),
+            },
+            background: Hsla::transparent_black(),
+        });
+        scene.finish();
+
+        let mut renderer = MetalHeadlessRenderer::new()?;
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(64)))?;
+
+        // Center is inside the rounded mask and erased to transparent.
+        assert_eq!(image.get_pixel(32, 32).0, [0, 0, 0, 0]);
+        // Outer corners fall outside the 16px radius and keep the red background intact.
+        for (x, y) in [(0, 0), (63, 0), (0, 63), (63, 63)] {
+            let [r, g, b, a] = image.get_pixel(x, y).0;
+            assert!(
+                r > 240 && g < 10 && b < 10 && a == 255,
+                "corner ({x}, {y}) was [{r}, {g}, {b}, {a}]"
+            );
+        }
+        Ok(())
     }
 }
